@@ -3120,6 +3120,7 @@ export class AdminService {
           requesterType: t.requesterType,
           requesterName,
           requesterLogoUrl,
+          interestType: (t as any).interestType ?? null,
           chatStatus: t.chatStatus,
           createdAt: t.createdAt,
           chatAcceptedAt: t.chatAcceptedAt,
@@ -3250,6 +3251,57 @@ export class AdminService {
 
     await this.prisma.spaceChatMessage.update({ where: { id: messageId }, data: { deletedAt: new Date() } });
     return { message: 'Message deleted', deleted: true };
+  }
+
+  async getSpaceChatDealsArchive(interestId: string) {
+    const deals = await this.prisma.spaceDeal.findMany({
+      where: {
+        spaceInterestId: interestId,
+        report: { status: 'APPROVED' },
+      },
+      include: { report: true },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return Promise.all(
+      deals.map(async (d) => {
+        if (!d.report) return d;
+        const proofUrls = await Promise.all(
+          (d.report.proofKeys ?? []).filter(Boolean).map(async (key) => {
+            try {
+              return await this.storageService.getPresignedDownloadUrl(key);
+            } catch {
+              return '';
+            }
+          }),
+        );
+        return { ...d, report: { ...d.report, proofUrls } };
+      }),
+    );
+  }
+
+  async getSpaceChatDeal(interestId: string) {
+    const deals = await this.prisma.spaceDeal.findMany({
+      where: { spaceInterestId: interestId },
+      include: { report: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    const activeDeal = deals.find((d) => d.report?.status !== 'APPROVED') || deals[0] || null;
+    if (!activeDeal) return null;
+    let report = activeDeal.report;
+    if (report) {
+      const proofUrls = await Promise.all(
+        (report.proofKeys ?? []).filter(Boolean).map(async (key) => {
+          try {
+            return await this.storageService.getPresignedDownloadUrl(key);
+          } catch {
+            return '';
+          }
+        }),
+      );
+      report = { ...report, proofUrls } as any;
+    }
+    return { ...activeDeal, report };
   }
 
   // ── Space Partner ↔ Community partnership chats (admin oversight) ──────────
@@ -3530,6 +3582,185 @@ export class AdminService {
     if (!message || message.communityCollaborationId !== interestId) throw new NotFoundException('Message not found');
     await this.prisma.communityCollaborationMessage.update({ where: { id: messageId }, data: { deletedAt: new Date() } });
     return { message: 'Message deleted', deleted: true };
+  }
+
+  // ── Brand ↔ Community collaboration chats (admin oversight) ─────────────
+
+  async listBrandCommunityCollaborationChats(status?: string) {
+    const threads = await this.prisma.brandCommunityCollaborationInterest.findMany({
+      where: status ? { chatStatus: status as any } : undefined,
+      include: {
+        requesterBrand: { select: { id: true, brandName: true, logoKey: true } },
+        targetCommunity: { select: { id: true, name: true, logoKey: true } },
+        chatMessages: { orderBy: { createdAt: 'desc' }, take: 1, select: { content: true, mediaKey: true } },
+      },
+      orderBy: [{ lastMessageAt: 'desc' }, { createdAt: 'desc' }],
+    });
+
+    return Promise.all(
+      threads.map(async (thread) => {
+        const [brandLogoUrl, communityLogoUrl] = await Promise.all([
+          thread.requesterBrand.logoKey ? this.storageService.getPresignedDownloadUrl(thread.requesterBrand.logoKey) : null,
+          thread.targetCommunity.logoKey ? this.storageService.getPresignedDownloadUrl(thread.targetCommunity.logoKey) : null,
+        ]);
+        const lastMessage = thread.chatMessages[0];
+        return {
+          id: thread.id,
+          requesterBrandId: thread.requesterBrandId,
+          targetCommunityId: thread.targetCommunityId,
+          brandName: thread.requesterBrand.brandName,
+          communityName: thread.targetCommunity.name,
+          brandLogoUrl,
+          communityLogoUrl,
+          interestDomain: thread.interestDomain || 'SPONSORSHIP',
+          chatStatus: thread.chatStatus,
+          createdAt: thread.createdAt,
+          chatAcceptedAt: thread.chatAcceptedAt,
+          lastMessageAt: thread.lastMessageAt ?? thread.createdAt,
+          lastMessagePreview: lastMessage ? (lastMessage.content || (lastMessage.mediaKey ? 'Attachment' : '')) : null,
+          unreadCount: 0,
+        };
+      }),
+    );
+  }
+
+  async getBrandCommunityCollaborationChatMessages(interestId: string) {
+    const interest = await this.prisma.brandCommunityCollaborationInterest.findUnique({
+      where: { id: interestId },
+      include: {
+        requesterBrand: { select: { id: true, brandName: true, logoKey: true } },
+        targetCommunity: { select: { id: true, name: true, logoKey: true } },
+      },
+    });
+    if (!interest) throw new NotFoundException('Chat thread not found');
+
+    const messages = await this.prisma.brandCommunityCollaborationMessage.findMany({
+      where: { collaborationId: interestId },
+      orderBy: { createdAt: 'asc' },
+      take: 200,
+      include: { sender: { select: { id: true, firstName: true, lastName: true, avatarUrl: true } } },
+    });
+
+    const [brandLogoUrl, communityLogoUrl] = await Promise.all([
+      interest.requesterBrand.logoKey ? this.storageService.getPresignedDownloadUrl(interest.requesterBrand.logoKey) : null,
+      interest.targetCommunity.logoKey ? this.storageService.getPresignedDownloadUrl(interest.targetCommunity.logoKey) : null,
+    ]);
+
+    const messagesWithUrls = await Promise.all(
+      messages.map(async (m) => ({
+        ...m,
+        mediaUrl: m.mediaKey ? await this.storageService.getPresignedDownloadUrl(m.mediaKey) : null,
+      })),
+    );
+
+    return {
+      chatStatus: interest.chatStatus,
+      interestDomain: interest.interestDomain || 'SPONSORSHIP',
+      brandName: interest.requesterBrand.brandName,
+      communityName: interest.targetCommunity.name,
+      brandLogoUrl,
+      communityLogoUrl,
+      messages: messagesWithUrls,
+    };
+  }
+
+  async sendBrandCommunityCollaborationChatMessage(
+    interestId: string,
+    adminId: string,
+    dto: { content?: string; mediaKey?: string; replyToId?: string },
+  ) {
+    const interest = await this.prisma.brandCommunityCollaborationInterest.findUnique({
+      where: { id: interestId },
+      include: {
+        requesterBrand: true,
+        targetCommunity: true,
+      },
+    });
+    if (!interest) throw new NotFoundException('Chat thread not found');
+    if (!dto.content?.trim() && !dto.mediaKey) {
+      throw new BadRequestException('Message must have text or media');
+    }
+
+    const message = await this.prisma.brandCommunityCollaborationMessage.create({
+      data: {
+        collaborationId: interestId,
+        senderType: 'ADMIN',
+        senderId: adminId,
+        content: dto.content?.trim() ?? '',
+        mediaKey: dto.mediaKey,
+        replyToId: dto.replyToId,
+      },
+      include: { sender: { select: { id: true, firstName: true, lastName: true, avatarUrl: true } } },
+    });
+
+    await this.prisma.brandCommunityCollaborationInterest.update({
+      where: { id: interestId },
+      data: { lastMessageAt: message.createdAt },
+    });
+
+    const mediaUrl = dto.mediaKey ? await this.storageService.getPresignedDownloadUrl(dto.mediaKey) : null;
+    return { ...message, mediaUrl };
+  }
+
+  async deleteBrandCommunityCollaborationChatMessage(interestId: string, messageId: string) {
+    const message = await this.prisma.brandCommunityCollaborationMessage.findUnique({ where: { id: messageId } });
+    if (!message || message.collaborationId !== interestId) throw new NotFoundException('Message not found');
+    await this.prisma.brandCommunityCollaborationMessage.update({
+      where: { id: messageId },
+      data: { deletedAt: new Date() },
+    });
+    return { message: 'Message deleted', deleted: true };
+  }
+
+  async getBrandCommunityCollaborationDealsArchive(interestId: string) {
+    const deals = await this.prisma.brandCommunityCollaborationDeal.findMany({
+      where: {
+        collaborationInterestId: interestId,
+        report: { status: 'APPROVED' },
+      },
+      include: { report: true },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return Promise.all(
+      deals.map(async (d) => {
+        if (!d.report) return d;
+        const proofUrls = await Promise.all(
+          (d.report.mediaKeys ?? []).filter(Boolean).map(async (key) => {
+            try {
+              return await this.storageService.getPresignedDownloadUrl(key);
+            } catch {
+              return '';
+            }
+          }),
+        );
+        return { ...d, report: { ...d.report, proofUrls } };
+      }),
+    );
+  }
+
+  async getBrandCommunityCollaborationDeal(interestId: string) {
+    const deals = await this.prisma.brandCommunityCollaborationDeal.findMany({
+      where: { collaborationInterestId: interestId },
+      include: { report: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    const activeDeal = deals.find((d) => d.report?.status !== 'APPROVED') || deals[0] || null;
+    if (!activeDeal) return null;
+    let report = activeDeal.report;
+    if (report) {
+      const proofUrls = await Promise.all(
+        (report.mediaKeys ?? []).filter(Boolean).map(async (key) => {
+          try {
+            return await this.storageService.getPresignedDownloadUrl(key);
+          } catch {
+            return '';
+          }
+        }),
+      );
+      report = { ...report, proofUrls } as any;
+    }
+    return { ...activeDeal, report };
   }
 
   // ── Community Space Deals: admin oversight of negotiated & locked space deals ──

@@ -2095,6 +2095,20 @@ export class AdminController {
     return this.adminService.deleteSpaceChatMessage(interestId, adminId, messageId);
   }
 
+  @Get('space-chats/:interestId/deals-archive')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR', 'SUPPORT')
+  @ApiOperation({ summary: 'List past approved deals with reports for a Space chat thread' })
+  getSpaceChatDealsArchive(@Param('interestId', ParseUUIDPipe) interestId: string) {
+    return this.adminService.getSpaceChatDealsArchive(interestId);
+  }
+
+  @Get('space-chats/:interestId/deal')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR', 'SUPPORT')
+  @ApiOperation({ summary: 'Get active deal for a Space chat thread' })
+  getSpaceChatDeal(@Param('interestId', ParseUUIDPipe) interestId: string) {
+    return this.adminService.getSpaceChatDeal(interestId);
+  }
+
   // ─── Space Partner ↔ Community partnership chats (admin oversight) ─────
 
   @Get('space-host-chats')
@@ -2187,6 +2201,54 @@ export class AdminController {
     @Param('messageId', ParseUUIDPipe) messageId: string,
   ) {
     return this.adminService.deleteCommunityCollaborationChatMessage(interestId, messageId);
+  }
+
+  // ─── Brand ↔ Community collaboration chats (admin oversight) ────────────
+
+  @Get('brand-community-collaboration-chats')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR', 'SUPPORT')
+  listBrandCommunityCollaborationChats(@Query('status') status?: string) {
+    return this.adminService.listBrandCommunityCollaborationChats(status);
+  }
+
+  @Get('brand-community-collaboration-chats/:interestId/messages')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR', 'SUPPORT')
+  getBrandCommunityCollaborationChatMessages(@Param('interestId', ParseUUIDPipe) interestId: string) {
+    return this.adminService.getBrandCommunityCollaborationChatMessages(interestId);
+  }
+
+  @Post('brand-community-collaboration-chats/:interestId/messages')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR', 'SUPPORT')
+  @HttpCode(HttpStatus.CREATED)
+  sendBrandCommunityCollaborationChatMessage(
+    @Param('interestId', ParseUUIDPipe) interestId: string,
+    @Body() dto: CreateCollaborationMessageDto,
+    @GetUser('id') adminId: string,
+  ) {
+    return this.adminService.sendBrandCommunityCollaborationChatMessage(interestId, adminId, dto);
+  }
+
+  @Delete('brand-community-collaboration-chats/:interestId/messages/:messageId')
+  @Roles('SUPER_ADMIN', 'MODERATOR', 'SUPPORT')
+  deleteBrandCommunityCollaborationChatMessage(
+    @Param('interestId', ParseUUIDPipe) interestId: string,
+    @Param('messageId', ParseUUIDPipe) messageId: string,
+  ) {
+    return this.adminService.deleteBrandCommunityCollaborationChatMessage(interestId, messageId);
+  }
+
+  @Get('brand-community-collaboration-chats/:interestId/deals-archive')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR', 'SUPPORT')
+  @ApiOperation({ summary: 'List past approved deals with reports for a Brand-Community chat thread' })
+  getBrandCommunityCollaborationDealsArchive(@Param('interestId', ParseUUIDPipe) interestId: string) {
+    return this.adminService.getBrandCommunityCollaborationDealsArchive(interestId);
+  }
+
+  @Get('brand-community-collaboration-chats/:interestId/deal')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR', 'SUPPORT')
+  @ApiOperation({ summary: 'Get active deal for a Brand-Community chat thread' })
+  getBrandCommunityCollaborationDeal(@Param('interestId', ParseUUIDPipe) interestId: string) {
+    return this.adminService.getBrandCommunityCollaborationDeal(interestId);
   }
 
   @Get('space-deals')
