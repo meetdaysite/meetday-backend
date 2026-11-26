@@ -16,6 +16,14 @@ import { SetMemberPermissionDto } from '../../common/team-access/dto/set-member-
 export class BrandsController {
   constructor(private readonly brandsService: BrandsService) {}
 
+  @Get()
+  @Roles('BRAND', 'HOST', 'COMMUNITY', 'SPACE_PARTNER')
+  @ApiOperation({ summary: 'List all brands with complete profiles' })
+  @ApiOkResponse({ description: 'List of brands with complete profiles.' })
+  listBrands() {
+    return this.brandsService.listCompleteBrands();
+  }
+
   @Get('me')
   @ApiOperation({ summary: "Get the authenticated brand's own profile" })
   @ApiOkResponse({ description: 'Brand profile, including `isProfileComplete`.' })

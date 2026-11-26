@@ -125,4 +125,51 @@ export class BrandsService {
     const brandProfileId = await this.teamAccessService.resolveBrandProfileId(userId);
     return this.teamAccessService.setBrandMemberPermission(brandProfileId, userId, memberId, canManageMembers);
   }
+
+  async listCompleteBrands() {
+    const profiles = await this.prisma.brandProfile.findMany({
+      select: {
+        id: true,
+        brandName: true,
+        socialLinks: true,
+        workEmail: true,
+        contactPhone: true,
+        logoKey: true,
+        companyType: true,
+        aboutCompany: true,
+        industry: true,
+        approvalStatus: true,
+        createdAt: true,
+        updatedAt: true,
+        categories: { select: { category: { select: { id: true, name: true } } } },
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+
+    const completeProfiles = await Promise.all(
+      profiles.map(async ({ categories, socialLinks, logoKey, ...rest }) => {
+        const links = (socialLinks ?? {}) as Record<string, string | undefined>;
+        const hasSocialLink = Object.values(links).some((v) => !!v);
+        const brandCategories = categories.map((c) => c.category);
+        const isComplete = !!rest.brandName && brandCategories.length > 0 && hasSocialLink;
+        if (!isComplete) return null;
+
+        const logoUrl = logoKey
+          ? await this.storageService.getPresignedDownloadUrl(logoKey).catch(() => null)
+          : null;
+
+        return {
+          ...rest,
+          socialLinks,
+          logoKey,
+          logoUrl,
+          categories: brandCategories,
+          isProfileComplete: true,
+        };
+      }),
+    );
+
+    const brands = completeProfiles.filter((b): b is NonNullable<typeof b> => b !== null);
+    return { brands, total: brands.length };
+  }
 }
