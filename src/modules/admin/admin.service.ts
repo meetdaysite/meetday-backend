@@ -3555,8 +3555,8 @@ export class AdminService {
         },
       });
       const [requesterLogoUrl, targetLogoUrl] = await Promise.all([
-        thread.requesterCommunity.logoKey ? this.storageService.getPresignedDownloadUrl(thread.requesterCommunity.logoKey) : null,
-        thread.targetCommunity.logoKey ? this.storageService.getPresignedDownloadUrl(thread.targetCommunity.logoKey) : null,
+        thread.requesterCommunity.logoKey ? this.storageService.getPresignedDownloadUrl(thread.requesterCommunity.logoKey).catch(() => null) : null,
+        thread.targetCommunity.logoKey ? this.storageService.getPresignedDownloadUrl(thread.targetCommunity.logoKey).catch(() => null) : null,
       ]);
       const lastMessage = thread.chatMessages[0];
       return {
