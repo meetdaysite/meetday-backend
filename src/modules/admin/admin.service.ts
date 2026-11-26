@@ -3105,8 +3105,8 @@ export class AdminService {
         const requesterLogoKey = t.requesterType === 'BRAND' ? (t.brandProfile?.logoKey ?? null) : (t.hostProfile?.communityProfile?.logoKey ?? null);
 
         const [spaceLogoUrl, requesterLogoUrl] = await Promise.all([
-          spaceLogoKey ? this.storageService.getPresignedDownloadUrl(spaceLogoKey) : null,
-          requesterLogoKey ? this.storageService.getPresignedDownloadUrl(requesterLogoKey) : null,
+          spaceLogoKey ? this.storageService.getPresignedDownloadUrl(spaceLogoKey).catch(() => null) : null,
+          requesterLogoKey ? this.storageService.getPresignedDownloadUrl(requesterLogoKey).catch(() => null) : null,
         ]);
 
         const requesterName =
@@ -3141,7 +3141,14 @@ export class AdminService {
   }
 
   async getSpaceChatMessages(interestId: string) {
-    const interest = await this.prisma.spaceInterest.findUnique({ where: { id: interestId } });
+    const interest = await this.prisma.spaceInterest.findUnique({
+      where: { id: interestId },
+      include: {
+        spaceCommunityProfile: { select: { id: true, name: true, logoKey: true } },
+        brandProfile: { select: { id: true, brandName: true, logoKey: true } },
+        hostProfile: { select: { id: true, displayName: true, communityProfile: { select: { name: true, logoKey: true } } } },
+      },
+    });
     if (!interest) throw new NotFoundException('Chat thread not found');
 
     const messages = await this.prisma.spaceChatMessage.findMany({
@@ -3165,19 +3172,42 @@ export class AdminService {
     const withMediaUrls = await Promise.all(
       messages.map(async ({ mediaKey, replyTo, ...m }) => ({
         ...m,
-        mediaUrl: mediaKey ? await this.storageService.getPresignedDownloadUrl(mediaKey) : null,
+        mediaUrl: mediaKey ? await this.storageService.getPresignedDownloadUrl(mediaKey).catch(() => null) : null,
         replyTo: replyTo
           ? { id: replyTo.id, senderType: replyTo.senderType, content: replyTo.deletedAt ? 'This message was deleted' : replyTo.content, hasMedia: !replyTo.deletedAt && !!replyTo.mediaKey }
           : null,
       })),
     );
 
+    const spaceLogoKey = interest.spaceCommunityProfile?.logoKey;
+    const requesterLogoKey =
+      interest.requesterType === 'BRAND'
+        ? (interest.brandProfile?.logoKey ?? null)
+        : (interest.hostProfile?.communityProfile?.logoKey ?? null);
+
+    const [spaceLogoUrl, requesterLogoUrl] = await Promise.all([
+      spaceLogoKey ? this.storageService.getPresignedDownloadUrl(spaceLogoKey).catch(() => null) : null,
+      requesterLogoKey ? this.storageService.getPresignedDownloadUrl(requesterLogoKey).catch(() => null) : null,
+    ]);
+
+    const requesterName =
+      interest.requesterType === 'BRAND'
+        ? (interest.brandProfile?.brandName ?? 'Brand')
+        : (interest.hostProfile?.communityProfile?.name ?? interest.hostProfile?.displayName ?? 'Community');
+
     // Opening the thread marks everything up to now as read for admins (shared across all admins).
     void this.prisma.spaceInterest
       .update({ where: { id: interestId }, data: { adminLastReadAt: new Date() } })
       .catch((err) => this.logger.error('Failed to update admin space chat read state', err));
 
-    return { messages: withMediaUrls, chatStatus: interest.chatStatus };
+    return {
+      messages: withMediaUrls,
+      chatStatus: interest.chatStatus,
+      spaceName: interest.spaceCommunityProfile?.name,
+      requesterName,
+      spaceLogoUrl,
+      requesterLogoUrl,
+    };
   }
 
   async sendSpaceChatMessage(interestId: string, adminId: string, dto: SendSpaceChatMessageDto) {
@@ -3600,8 +3630,8 @@ export class AdminService {
     return Promise.all(
       threads.map(async (thread) => {
         const [brandLogoUrl, communityLogoUrl] = await Promise.all([
-          thread.requesterBrand.logoKey ? this.storageService.getPresignedDownloadUrl(thread.requesterBrand.logoKey) : null,
-          thread.targetCommunity.logoKey ? this.storageService.getPresignedDownloadUrl(thread.targetCommunity.logoKey) : null,
+          thread.requesterBrand.logoKey ? this.storageService.getPresignedDownloadUrl(thread.requesterBrand.logoKey).catch(() => null) : null,
+          thread.targetCommunity.logoKey ? this.storageService.getPresignedDownloadUrl(thread.targetCommunity.logoKey).catch(() => null) : null,
         ]);
         const lastMessage = thread.chatMessages[0];
         return {
@@ -3642,14 +3672,14 @@ export class AdminService {
     });
 
     const [brandLogoUrl, communityLogoUrl] = await Promise.all([
-      interest.requesterBrand.logoKey ? this.storageService.getPresignedDownloadUrl(interest.requesterBrand.logoKey) : null,
-      interest.targetCommunity.logoKey ? this.storageService.getPresignedDownloadUrl(interest.targetCommunity.logoKey) : null,
+      interest.requesterBrand.logoKey ? this.storageService.getPresignedDownloadUrl(interest.requesterBrand.logoKey).catch(() => null) : null,
+      interest.targetCommunity.logoKey ? this.storageService.getPresignedDownloadUrl(interest.targetCommunity.logoKey).catch(() => null) : null,
     ]);
 
     const messagesWithUrls = await Promise.all(
       messages.map(async (m) => ({
         ...m,
-        mediaUrl: m.mediaKey ? await this.storageService.getPresignedDownloadUrl(m.mediaKey) : null,
+        mediaUrl: m.mediaKey ? await this.storageService.getPresignedDownloadUrl(m.mediaKey).catch(() => null) : null,
       })),
     );
 
