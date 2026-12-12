@@ -13,9 +13,10 @@ import { RedisModule } from '../../common/redis/redis.module';
 import { RefundsModule } from '../refunds/refunds.module';
 import { SponsorshipModule } from '../sponsorship/sponsorship.module';
 import { TeamAccessModule } from '../../common/team-access/team-access.module';
+import { CheckInModule } from '../check-in/check-in.module';
 
 @Module({
-  imports: [BullModule.registerQueue({ name: 'mail' }), ConfigModule, NotificationsModule, ReviewsModule, InterestsModule, RedisModule, RefundsModule, SponsorshipModule, TeamAccessModule],
+  imports: [BullModule.registerQueue({ name: 'mail' }), ConfigModule, NotificationsModule, ReviewsModule, InterestsModule, RedisModule, RefundsModule, SponsorshipModule, TeamAccessModule, CheckInModule],
   controllers: [AdminController, AdminDashboardController],
   providers: [AdminService, AdminDashboardService, RolesGuard],
   exports: [AdminService],

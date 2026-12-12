@@ -24,10 +24,174 @@ export class CheckInService {
     private readonly mailService: MailService,
   ) {}
 
+  private buildCommunityScannerUrl(token: string): string {
+    const appUrl = (this.configService.get<string>('frontendUrl') ?? '').replace(/\/+$/, '');
+    return `${appUrl}/community/scan?token=${token}`;
+  }
+
+  private extractCommunityName(order: {
+    communityEligibility?: {
+      hostProfile?: { communityName: string | null; displayName: string | null } | null;
+    } | null;
+  }): string | null {
+    const hp = order.communityEligibility?.hostProfile;
+    if (!hp) return null;
+    return hp.communityName || hp.displayName || null;
+  }
+
+  async getOrCreateAdminScannerSession(adminUserId: string, eventId: string) {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: {
+        id: true,
+        kind: true,
+        title: true,
+        eventDate: true,
+        endDate: true,
+        startTime: true,
+        endTime: true,
+      },
+    });
+    if (!event) throw new NotFoundException('Event not found');
+    if (event.kind !== 'TICKETED_ONLY') {
+      throw new BadRequestException('Admin scanner sessions are only for Ticketed Events');
+    }
+
+    const now = new Date();
+    const existing = await this.prisma.eventScannerSession.findFirst({
+      where: {
+        eventId,
+        isActive: true,
+        expiresAt: { gt: now },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (existing) {
+      return {
+        ...existing,
+        scannerUrl: this.buildCommunityScannerUrl(existing.token),
+      };
+    }
+
+    const admin = await this.prisma.user.findUnique({
+      where: { id: adminUserId },
+      select: { firstName: true, lastName: true, email: true },
+    });
+
+    const eventEnd = getEventEndAt(event);
+    const minExpiry = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+    const eventExpiry = eventEnd ? new Date(eventEnd.getTime() + 60 * 60 * 1000) : minExpiry;
+    const expiresAt = eventExpiry > minExpiry ? eventExpiry : minExpiry;
+
+    const token = randomBytes(32).toString('hex');
+    const staffName = admin ? `${admin.firstName} ${admin.lastName}`.trim() || 'Admin Scanner' : 'Admin Scanner';
+
+    const session = await this.prisma.eventScannerSession.create({
+      data: {
+        eventId,
+        staffName,
+        staffEmail: admin?.email ?? 'admin@meetday.ai',
+        label: 'Admin Gate',
+        token,
+        expiresAt,
+        createdByUserId: adminUserId,
+      },
+    });
+
+    this.auditLogService.log({
+      actorId: adminUserId,
+      actorRole: 'ADMIN',
+      action: 'SCANNER_SESSION_CREATED',
+      entityType: 'SCANNER_SESSION',
+      entityId: session.id,
+      metadata: { eventId, label: session.label, expiresAt: session.expiresAt },
+    });
+
+    return {
+      ...session,
+      scannerUrl: this.buildCommunityScannerUrl(session.token),
+    };
+  }
+
+  async getAdminScannerStatus(eventId: string) {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: { id: true, kind: true },
+    });
+    if (!event) throw new NotFoundException('Event not found');
+    if (event.kind !== 'TICKETED_ONLY') {
+      throw new BadRequestException('Admin scanner status is only for Ticketed Events');
+    }
+
+    const now = new Date();
+    const [activeSession, totalIssued, checkedIn] = await Promise.all([
+      this.prisma.eventScannerSession.findFirst({
+        where: { eventId, isActive: true, expiresAt: { gt: now } },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.orderAttendee.count({
+        where: {
+          cancelledAt: null,
+          orderItem: { order: { eventId, status: 'CONFIRMED' } },
+        },
+      }),
+      this.prisma.orderAttendee.count({
+        where: {
+          cancelledAt: null,
+          checkedInAt: { not: null },
+          orderItem: { order: { eventId, status: 'CONFIRMED' } },
+        },
+      }),
+    ]);
+
+    return {
+      session: activeSession
+        ? {
+            ...activeSession,
+            scannerUrl: this.buildCommunityScannerUrl(activeSession.token),
+          }
+        : null,
+      stats: {
+        totalIssued,
+        checkedIn,
+        remaining: totalIssued - checkedIn,
+      },
+    };
+  }
+
+  async revokeAdminScannerSessions(adminUserId: string, eventId: string) {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: { id: true, kind: true },
+    });
+    if (!event) throw new NotFoundException('Event not found');
+    if (event.kind !== 'TICKETED_ONLY') {
+      throw new BadRequestException('Admin scanner sessions can only be revoked for Ticketed Events');
+    }
+
+    const { count } = await this.prisma.eventScannerSession.updateMany({
+      where: { eventId, isActive: true },
+      data: { isActive: false },
+    });
+
+    this.auditLogService.log({
+      actorId: adminUserId,
+      actorRole: 'ADMIN',
+      action: 'SCANNER_SESSION_CREATED',
+      entityType: 'EVENT',
+      entityId: eventId,
+      metadata: { action: 'REVOKED', revokedCount: count },
+    });
+
+    return { revokedCount: count };
+  }
+
   async createScannerSession(hostUserId: string, eventId: string, dto: CreateScannerSessionDto) {
     const event = await this.prisma.event.findUnique({
       where: { id: eventId },
       select: {
+        kind: true,
         title: true,
         eventDate: true,
         endDate: true,
@@ -37,7 +201,8 @@ export class CheckInService {
       },
     });
     if (!event) throw new NotFoundException('Event not found');
-    if (event.hostProfile.userId !== hostUserId) throw new ForbiddenException('You do not own this event');
+    if (event.kind === 'TICKETED_ONLY' || !event.hostProfile || event.hostProfile.userId !== hostUserId)
+      throw new ForbiddenException('You do not own this event');
 
     if (!event.eventDate || !event.endTime) {
       throw new BadRequestException('Event must have a date and end time set before inviting scanner staff');
@@ -86,7 +251,8 @@ export class CheckInService {
       include: { hostProfile: { select: { userId: true } } },
     });
     if (!event) throw new NotFoundException('Event not found');
-    if (event.hostProfile.userId !== hostUserId) throw new ForbiddenException('You do not own this event');
+    if (event.kind === 'TICKETED_ONLY' || !event.hostProfile || event.hostProfile.userId !== hostUserId)
+      throw new ForbiddenException('You do not own this event');
 
     const sessions = await this.prisma.eventScannerSession.findMany({
       where: { eventId },
@@ -109,7 +275,12 @@ export class CheckInService {
     });
     if (!session) throw new NotFoundException('Scanner session not found');
     if (session.eventId !== eventId) throw new NotFoundException('Scanner session not found');
-    if (session.event.hostProfile.userId !== hostUserId) throw new ForbiddenException('You do not own this event');
+    if (
+      session.event.kind === 'TICKETED_ONLY' ||
+      !session.event.hostProfile ||
+      session.event.hostProfile.userId !== hostUserId
+    )
+      throw new ForbiddenException('You do not own this event');
     if (!session.isActive) throw new BadRequestException('Session is already inactive');
 
     return this.prisma.eventScannerSession.update({
@@ -124,7 +295,8 @@ export class CheckInService {
       include: { hostProfile: { select: { userId: true } } },
     });
     if (!event) throw new NotFoundException('Event not found');
-    if (event.hostProfile.userId !== hostUserId) throw new ForbiddenException('You do not own this event');
+    if (event.kind === 'TICKETED_ONLY' || !event.hostProfile || event.hostProfile.userId !== hostUserId)
+      throw new ForbiddenException('You do not own this event');
 
     // Total attendees across all confirmed orders for this event
     const totalCount = await this.prisma.orderAttendee.count({
@@ -198,13 +370,22 @@ export class CheckInService {
         orderItem: {
           include: {
             ticket: { select: { name: true } },
-            attendees: { select: { id: true, checkedInAt: true }, orderBy: { id: 'asc' } },
+            attendees: {
+              where: { cancelledAt: null },
+              select: { id: true, checkedInAt: true },
+              orderBy: { id: 'asc' },
+            },
             order: {
               select: {
                 bookingId: true,
                 eventId: true,
                 status: true,
-                event: { select: { status: true } },
+                event: { select: { status: true, kind: true } },
+                communityEligibility: {
+                  select: {
+                    hostProfile: { select: { communityName: true, displayName: true } },
+                  },
+                },
               },
             },
           },
@@ -219,6 +400,10 @@ export class CheckInService {
       throw new BadRequestException('This event has been cancelled');
     if (attendee.orderItem.order.status !== 'CONFIRMED')
       throw new BadRequestException('Ticket order is not confirmed');
+    if (attendee.cancelledAt)
+      throw new BadRequestException('This ticket has been cancelled');
+
+    const communityName = this.extractCommunityName(attendee.orderItem.order);
 
     if (attendee.checkedInAt) {
       this.auditLogService.log({
@@ -243,18 +428,21 @@ export class CheckInService {
         checkedInAt: attendee.checkedInAt,
         ticketCodeSuffix: dto.ticketCode.slice(-4),
         gateName,
+        attendeeName: attendee.fullName,
+        communityName,
         order: this.buildGroupView(attendee.orderItem),
       };
     }
 
+    const checkedInAt = new Date();
     await this.prisma.orderAttendee.update({
       where: { id: attendee.id },
-      data: { checkedInAt: new Date(), scannedBySessionId: session.id },
+      data: { checkedInAt, scannedBySessionId: session.id },
     });
 
     // Re-fetch siblings for accurate post-update counts
     const siblings = await this.prisma.orderAttendee.findMany({
-      where: { orderItemId: attendee.orderItemId },
+      where: { orderItemId: attendee.orderItemId, cancelledAt: null },
       select: { id: true, checkedInAt: true },
       orderBy: { id: 'asc' },
     });
@@ -273,7 +461,9 @@ export class CheckInService {
 
     return {
       alreadyCheckedIn: false,
-      checkedInAt: new Date(),
+      checkedInAt,
+      attendeeName: attendee.fullName,
+      communityName,
       order: this.buildGroupView({ ...attendee.orderItem, attendees: siblings }),
     };
   }
@@ -299,7 +489,13 @@ export class CheckInService {
   async getScannerLiveStats(token: string) {
     const session = await this.prisma.eventScannerSession.findUnique({
       where: { token },
-      select: { id: true, eventId: true, isActive: true, expiresAt: true },
+      select: {
+        id: true,
+        eventId: true,
+        isActive: true,
+        expiresAt: true,
+        event: { select: { kind: true } },
+      },
     });
 
     if (!session) throw new UnauthorizedException('Invalid scanner token');
@@ -308,15 +504,35 @@ export class CheckInService {
 
     const [checkedInThisGate, totalRemaining] = await Promise.all([
       this.prisma.orderAttendee.count({
-        where: { scannedBySessionId: session.id },
+        where: { scannedBySessionId: session.id, cancelledAt: null },
       }),
       this.prisma.orderAttendee.count({
         where: {
+          cancelledAt: null,
           orderItem: { order: { eventId: session.eventId, status: 'CONFIRMED' } },
           checkedInAt: null,
         },
       }),
     ]);
+
+    if (session.event?.kind === 'TICKETED_ONLY') {
+      const [totalIssued, checkedIn] = await Promise.all([
+        this.prisma.orderAttendee.count({
+          where: {
+            cancelledAt: null,
+            orderItem: { order: { eventId: session.eventId, status: 'CONFIRMED' } },
+          },
+        }),
+        this.prisma.orderAttendee.count({
+          where: {
+            cancelledAt: null,
+            checkedInAt: { not: null },
+            orderItem: { order: { eventId: session.eventId, status: 'CONFIRMED' } },
+          },
+        }),
+      ]);
+      return { checkedInThisGate, totalRemaining, totalIssued, checkedIn };
+    }
 
     return { checkedInThisGate, totalRemaining };
   }
@@ -365,11 +581,19 @@ export class CheckInService {
         bookingId: true,
         eventId: true,
         status: true,
+        communityEligibility: {
+          select: {
+            hostProfile: { select: { communityName: true, displayName: true } },
+          },
+        },
         items: {
           select: {
             id: true,
             ticket: { select: { name: true } },
-            attendees: { select: { checkedInAt: true } },
+            attendees: {
+              where: { cancelledAt: null },
+              select: { id: true, fullName: true, checkedInAt: true },
+            },
           },
         },
       },
@@ -378,9 +602,14 @@ export class CheckInService {
     if (!order || order.eventId !== session.eventId)
       throw new NotFoundException('Booking not found for this event');
 
+    const communityName = this.extractCommunityName(order);
+    const firstAttendee = order.items[0]?.attendees?.[0];
+
     return {
       bookingCode: order.bookingId,
       orderStatus: order.status,
+      ...(firstAttendee?.fullName ? { attendeeName: firstAttendee.fullName } : {}),
+      communityName,
       items: order.items.map((item) => ({
         orderItemId: item.id,
         ticketType: item.ticket.name,
@@ -411,6 +640,11 @@ export class CheckInService {
                 eventId: true,
                 status: true,
                 event: { select: { status: true } },
+                communityEligibility: {
+                  select: {
+                    hostProfile: { select: { communityName: true, displayName: true } },
+                  },
+                },
               },
             },
           },
@@ -425,11 +659,16 @@ export class CheckInService {
       throw new BadRequestException('This event has been cancelled');
     if (attendee.orderItem.order.status !== 'CONFIRMED')
       throw new BadRequestException('Ticket order is not confirmed');
+    if (attendee.cancelledAt)
+      throw new BadRequestException('This ticket has been cancelled');
+
+    const communityName = this.extractCommunityName(attendee.orderItem.order);
 
     if (attendee.checkedInAt) {
       return {
         alreadyCheckedIn: true,
         checkedInAt: attendee.checkedInAt,
+        communityName,
         attendee: {
           fullName: attendee.fullName,
           ticketName: attendee.orderItem.ticket.name,
@@ -459,6 +698,7 @@ export class CheckInService {
     return {
       alreadyCheckedIn: false,
       checkedInAt: updated.checkedInAt,
+      communityName,
       attendee: {
         fullName: updated.fullName,
         ticketName: updated.orderItem.ticket.name,

@@ -69,6 +69,7 @@ export class OrdersService {
       where: { id: dto.eventId },
       select: {
         id: true,
+        kind: true,
         status: true,
         eventDate: true,
         platformFeeWaived: true,
@@ -88,7 +89,8 @@ export class OrdersService {
 
     if (!event) throw new NotFoundException('Event not found');
     if (event.status !== 'PUBLISHED') throw new BadRequestException('Event is not available for booking');
-    if (event.hostProfile.approvalStatus === 'SUSPENDED') throw new BadRequestException('Event is not available for booking');
+    if (event.kind !== 'TICKETED_ONLY' && event.hostProfile?.approvalStatus === 'SUSPENDED')
+      throw new BadRequestException('Event is not available for booking');
     if (event.eventDate && event.eventDate < new Date()) throw new BadRequestException('Event has already passed');
 
     const ticketIds = dto.items.map((i) => i.ticketId);
@@ -223,7 +225,7 @@ export class OrdersService {
     const paidNetSubtotal = Math.max(0, paidSubtotal - discountAmount);
 
     let feeRate = 0;
-    if (!event.platformFeeWaived) {
+    if (!event.platformFeeWaived && event.kind !== 'TICKETED_ONLY' && event.hostProfile) {
       const activeSub = event.hostProfile.subscriptions[0];
       if (activeSub) {
         feeRate = activeSub.lockedFeeRate;
@@ -315,9 +317,10 @@ export class OrdersService {
       }
 
       // Resolve host fee promo and compute final financials (inside tx for atomicity)
-      const promo = event.platformFeeWaived
-        ? null
-        : await this.resolveHostFeePromoInTx(tx, event.hostProfile.id, dto.eventId);
+      const promo =
+        event.platformFeeWaived || event.kind === 'TICKETED_ONLY' || !event.hostProfile
+          ? null
+          : await this.resolveHostFeePromoInTx(tx, event.hostProfile.id, dto.eventId);
 
       let platformFee = Math.round(paidNetSubtotal * feeRate * 100) / 100;
       if (promo) {

@@ -37,6 +37,7 @@ export class ReviewsService {
       where: { id: dto.eventId },
       select: {
         id: true,
+        kind: true,
         eventDate: true,
         endDate: true,
         startTime: true,
@@ -46,7 +47,7 @@ export class ReviewsService {
         hostProfile: { select: { userId: true } },
       },
     });
-    if (!event) throw new NotFoundException('Event not found');
+    if (!event || event.kind === 'TICKETED_ONLY') throw new NotFoundException('Event not found');
     if (!hasEventEnded(event))
       throw new BadRequestException('You can only review an event after it has taken place');
 
@@ -177,8 +178,11 @@ export class ReviewsService {
   }
 
   async getEventReviews(eventId: string, page = 1, limit = 20) {
-    const event = await this.prisma.event.findUnique({ where: { id: eventId }, select: { id: true } });
-    if (!event) throw new NotFoundException('Event not found');
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: { id: true, kind: true },
+    });
+    if (!event || event.kind === 'TICKETED_ONLY') throw new NotFoundException('Event not found');
 
     const [reviews, total, agg, hostAgg] = await Promise.all([
       this.prisma.eventReview.findMany({
@@ -271,7 +275,7 @@ export class ReviewsService {
     });
 
     if (!photo) throw new NotFoundException('Photo not found');
-    if (photo.review.event.hostProfile.userId !== hostUserId)
+    if (!photo.review.event.hostProfile || photo.review.event.hostProfile.userId !== hostUserId)
       throw new ForbiddenException('You do not own this event');
     if (photo.approvalStatus !== 'PENDING')
       throw new BadRequestException('Photo has already been moderated');
@@ -325,9 +329,9 @@ export class ReviewsService {
   async getHighlightsForEvent(eventId: string) {
     const event = await this.prisma.event.findUnique({
       where: { id: eventId },
-      select: { categoryId: true },
+      select: { kind: true, categoryId: true },
     });
-    if (!event) throw new NotFoundException('Event not found');
+    if (!event || event.kind === 'TICKETED_ONLY') throw new NotFoundException('Event not found');
     if (!event.categoryId) return [];
 
     return this.prisma.categoryHighlight.findMany({

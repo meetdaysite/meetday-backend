@@ -33,6 +33,7 @@ export class PayoutsCron {
     // so there's nothing to pay out (see prisma/scripts/seed-meetday-host.ts).
     const eligibleEvents = await this.prisma.event.findMany({
       where: {
+        kind: 'HOST_EVENT',
         // COMPLETED events are the common case here (payouts run after the event ends); include both
         // so a payout is never skipped just because the completion cron already flipped the status.
         status: { in: APPROVED_EVENT_STATUSES },

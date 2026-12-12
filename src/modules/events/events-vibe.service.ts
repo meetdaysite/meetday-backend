@@ -46,9 +46,9 @@ export class EventsVibeService {
   async getVibeMatch(eventId: string, dto: VibeMatchDto, userId?: string) {
     const event = await this.prisma.event.findUnique({
       where: { id: eventId },
-      select: { id: true, categoryId: true, crowdPulse: true },
+      select: { id: true, kind: true, categoryId: true, crowdPulse: true },
     });
-    if (!event) throw new NotFoundException('Event not found');
+    if (!event || event.kind === 'TICKETED_ONLY') throw new NotFoundException('Event not found');
 
     // Graph proximity is only available for an authenticated caller.
     // For authenticated callers, also fetch their stored profile — body is ignored.
@@ -154,9 +154,9 @@ export class EventsVibeService {
   async getCrowdPulse(eventId: string) {
     const event = await this.prisma.event.findUnique({
       where: { id: eventId },
-      select: { id: true, crowdPulse: true },
+      select: { id: true, kind: true, crowdPulse: true },
     });
-    if (!event) throw new NotFoundException('Event not found');
+    if (!event || event.kind === 'TICKETED_ONLY') throw new NotFoundException('Event not found');
 
     let pulse = event.crowdPulse as unknown as CrowdPulseCache | null;
     if (!pulse || pulse.confidence == null) {

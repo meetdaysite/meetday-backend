@@ -1,0 +1,120 @@
+import {
+  ArrayMinSize,
+  IsArray,
+  IsDateString,
+  IsInt,
+  IsNotEmpty,
+  IsNumber,
+  IsOptional,
+  IsString,
+  Matches,
+  MaxLength,
+  Min,
+  MinLength,
+  ValidateNested,
+} from 'class-validator';
+import { Type } from 'class-transformer';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+
+export class CreateAdminEventTicketDto {
+  @ApiProperty({ example: 'General Admission', maxLength: 100 })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  name: string;
+
+  @ApiProperty({ example: 499, minimum: 0 })
+  @IsNumber()
+  @Min(0)
+  price: number;
+
+  @ApiProperty({ example: 100, minimum: 1 })
+  @IsInt()
+  @Min(1)
+  totalCapacity: number;
+
+  @ApiPropertyOptional({ example: 'Includes entry + welcome drink', maxLength: 500 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  description?: string;
+}
+
+export class CreateAdminEventDto {
+  @ApiProperty({ example: 'Indie Music Night', maxLength: 200 })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  title: string;
+
+  @ApiPropertyOptional({ example: 'An evening of live indie performances.' })
+  @IsOptional()
+  @IsString()
+  description?: string;
+
+  @ApiProperty({ example: '2026-12-20T00:00:00.000Z' })
+  @IsDateString()
+  eventDate: string;
+
+  @ApiPropertyOptional({ example: '2026-12-21T00:00:00.000Z' })
+  @IsOptional()
+  @IsDateString()
+  endDate?: string;
+
+  @ApiProperty({ example: '6:00 PM' })
+  @IsString()
+  @IsNotEmpty()
+  startTime: string;
+
+  @ApiProperty({ example: '10:00 PM' })
+  @IsString()
+  @IsNotEmpty()
+  endTime: string;
+
+  @ApiProperty({ example: 'AntiSocial Lower Parel', maxLength: 200 })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  venueName: string;
+
+  @ApiPropertyOptional({ example: 'Mathuradas Mill Compound, Lower Parel, Mumbai', maxLength: 500 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  fullAddress?: string;
+
+  @ApiProperty({ example: 'Mumbai', maxLength: 100 })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  city: string;
+
+  @ApiPropertyOptional({ example: 19.0022 })
+  @IsOptional()
+  @IsNumber()
+  latitude?: number;
+
+  @ApiPropertyOptional({ example: 72.8286 })
+  @IsOptional()
+  @IsNumber()
+  longitude?: number;
+
+  @ApiProperty({
+    example: 'indie-music-night',
+    description: 'Lowercase letters, digits, hyphens only (3-40 chars)',
+  })
+  @IsString()
+  @MinLength(3)
+  @MaxLength(40)
+  @Matches(/^[a-z0-9-]+$/, {
+    message: 'slug must contain only lowercase letters, digits, and hyphens',
+  })
+  slug: string;
+
+  @ApiProperty({ type: [CreateAdminEventTicketDto] })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ValidateNested({ each: true })
+  @Type(() => CreateAdminEventTicketDto)
+  tickets: CreateAdminEventTicketDto[];
+}

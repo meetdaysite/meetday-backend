@@ -1032,7 +1032,7 @@ describe('AdminService', () => {
       const result = await service.listPendingEvents(1, 20);
       expect(result.total).toBe(1);
       expect(prisma.event.findMany).toHaveBeenCalledWith(
-        expect.objectContaining({ where: { status: 'UNDER_REVIEW' } }),
+        expect.objectContaining({ where: { kind: 'HOST_EVENT', status: 'UNDER_REVIEW' } }),
       );
     });
   });

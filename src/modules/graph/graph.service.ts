@@ -108,9 +108,10 @@ export class GraphService {
   async getSocialProximity(userId: string, eventId: string) {
     const event = await this.prisma.event.findUnique({
       where: { id: eventId },
-      select: { id: true, status: true },
+      select: { id: true, kind: true, status: true },
     });
-    if (!event || event.status !== 'PUBLISHED') throw new NotFoundException('Event not found');
+    if (!event || event.kind === 'TICKETED_ONLY' || event.status !== 'PUBLISHED')
+      throw new NotFoundException('Event not found');
 
     return this.computeProximity(userId, eventId);
   }

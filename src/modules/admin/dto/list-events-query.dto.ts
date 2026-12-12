@@ -1,9 +1,14 @@
 import { IsEnum, IsInt, IsOptional, IsString, IsUUID, Min } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { EventStatus } from '@prisma/client';
+import { EventKind, EventStatus } from '@prisma/client';
 
 export class ListEventsQueryDto {
+  @ApiPropertyOptional({ enum: EventKind })
+  @IsOptional()
+  @IsEnum(EventKind)
+  kind?: EventKind;
+
   @ApiPropertyOptional({ enum: EventStatus })
   @IsOptional()
   @IsEnum(EventStatus)

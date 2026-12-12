@@ -81,6 +81,9 @@ export const envSchema = z.object({
   MEDIA_GC_DRY_RUN: z.string().default('true').transform((v) => v !== 'false'), // when true, log what would be deleted but delete nothing
   MEDIA_GC_GRACE_DAYS: z.coerce.number().int().nonnegative().default(7), // only delete objects older than this (guards freshly-uploaded-not-yet-saved)
   MEDIA_GC_MAX_DELETES_PER_RUN: z.coerce.number().int().positive().default(1000), // safety cap: abort if a run would delete more than this
+
+  // Comma-separated extra reserved slugs for admin ticketed-only events
+  RESERVED_EVENT_SLUGS: z.string().optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;

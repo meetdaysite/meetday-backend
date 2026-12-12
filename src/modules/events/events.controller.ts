@@ -77,6 +77,20 @@ export class EventsController {
     return this.eventsService.browseEvents(query, firebaseUid);
   }
 
+  @Get('ticketed/:slug')
+  @Public()
+  @ApiOperation({
+    summary: 'Get ticketed-only event public summary by slug',
+    description:
+      'Returns basic event metadata (title, date, venue, city) for a published TICKETED_ONLY event. ' +
+      'Does not expose ticket tiers or pricing. Returns 404 for HOST_EVENT or unknown slugs.',
+  })
+  @ApiOkResponse({ description: 'Ticketed event summary.' })
+  @ApiNotFoundResponse({ description: 'Event not found.' })
+  getTicketedEventBySlug(@Param('slug') slug: string) {
+    return this.eventsService.getTicketedEventBySlug(slug);
+  }
+
   @Get('saved')
   @ApiOperation({ summary: 'List events saved by the authenticated user' })
   @ApiOkResponse({ description: 'Paginated list of saved events. Each item includes `isSaved: true`.' })

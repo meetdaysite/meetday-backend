@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsDateString,
   IsEnum,
   IsInt,
@@ -135,10 +136,17 @@ export class CreateCouponDto {
     example: 'event-uuid',
     description:
       'Restrict this coupon to a specific event. Only valid when target is ATTENDEE. ' +
-      'Omit for a platform-wide code usable on any event.',
+      'Required when creating a ticketed-event coupon; omit for a platform-wide code.',
   })
   @IsOptional()
   @IsUUID('4')
   @EventIdRequiresAttendeeTarget()
   eventId?: string;
+
+  @ApiPropertyOptional({
+    description: 'When true, enforces that eventId is present and belongs to a TICKETED_ONLY event.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  forTicketedEvent?: boolean;
 }

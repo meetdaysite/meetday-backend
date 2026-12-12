@@ -1,4 +1,4 @@
-import { IsBoolean, IsEnum, IsInt, IsOptional, Min } from 'class-validator';
+import { IsBoolean, IsEnum, IsInt, IsOptional, IsUUID, Min } from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import { CouponTarget } from '@prisma/client';
@@ -22,6 +22,11 @@ export class ListCouponsQueryDto {
   @IsOptional()
   @IsEnum(CouponTarget)
   target?: CouponTarget;
+
+  @ApiPropertyOptional({ example: 'event-uuid', description: 'Filter by linked event ID' })
+  @IsOptional()
+  @IsUUID('4')
+  eventId?: string;
 
   @ApiPropertyOptional({ example: true, description: 'Filter by active status' })
   @IsOptional()

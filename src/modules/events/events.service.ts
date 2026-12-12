@@ -5,7 +5,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { EventStatus, Prisma, Visibility } from '@prisma/client';
+import { EventKind, EventStatus, Prisma, Visibility } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { StorageService } from '../../common/storage/storage.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -154,7 +154,7 @@ export class EventsService {
       include: { hostProfile: { select: { userId: true } } },
     });
     if (!event) throw new NotFoundException('Event not found');
-    if (event.hostProfile.userId !== userId)
+    if (event.kind === EventKind.TICKETED_ONLY || !event.hostProfile || event.hostProfile.userId !== userId)
       throw new ForbiddenException('You do not own this event');
     // DRAFT and UNDER_REVIEW are freely editable (no orders can exist until PUBLISHED). Published
     // events go through the admin-reviewed revision flow instead.
@@ -229,7 +229,7 @@ export class EventsService {
       include: { hostProfile: { select: { userId: true } } },
     });
     if (!event) throw new NotFoundException('Event not found');
-    if (event.hostProfile.userId !== userId)
+    if (event.kind === EventKind.TICKETED_ONLY || !event.hostProfile || event.hostProfile.userId !== userId)
       throw new ForbiddenException('You do not own this event');
     if (event.status !== EventStatus.PUBLISHED)
       throw new ForbiddenException(
@@ -323,7 +323,7 @@ export class EventsService {
       },
     });
     if (!event) throw new NotFoundException('Event not found');
-    if (event.hostProfile.userId !== userId)
+    if (event.kind === EventKind.TICKETED_ONLY || !event.hostProfile || event.hostProfile.userId !== userId)
       throw new ForbiddenException('You do not own this event');
     if (event.hostProfile.approvalStatus === 'SUSPENDED')
       throw new ForbiddenException('Your account is suspended. Please contact support.');
@@ -500,7 +500,7 @@ export class EventsService {
       },
     });
     if (!event) throw new NotFoundException('Event not found');
-    if (event.hostProfile.userId !== userId)
+    if (event.kind === EventKind.TICKETED_ONLY || !event.hostProfile || event.hostProfile.userId !== userId)
       throw new ForbiddenException('You do not own this event');
     const { revisions = [], ...eventRest } = event;
     const withMedia = await this.withSignedMedia(eventRest);
@@ -608,7 +608,7 @@ export class EventsService {
       include: { hostProfile: { select: { userId: true } } },
     });
     if (!event) throw new NotFoundException('Event not found');
-    if (event.hostProfile.userId !== userId)
+    if (event.kind === EventKind.TICKETED_ONLY || !event.hostProfile || event.hostProfile.userId !== userId)
       throw new ForbiddenException('You do not own this event');
     if (event.status !== EventStatus.PUBLISHED)
       throw new BadRequestException('Only PUBLISHED events can be cancelled');
@@ -664,7 +664,9 @@ export class EventsService {
       return result;
     });
 
-    await this.syncTotalEventsHosted(event.hostProfileId);
+    if (event.hostProfileId) {
+      await this.syncTotalEventsHosted(event.hostProfileId);
+    }
 
     this.auditLogService.log({
       actorId: userId,
@@ -755,6 +757,7 @@ export class EventsService {
     };
 
     const where: Prisma.EventWhereInput = {
+      kind: EventKind.HOST_EVENT,
       status: EventStatus.PUBLISHED,
       visibility: Visibility.PUBLIC,
       ...categoryFilter,
@@ -826,7 +829,12 @@ export class EventsService {
   async getPublicEventById(eventId: string, firebaseUid?: string | null) {
     const event = await this.prisma.event.findUnique({
       // COMPLETED included so an attendee can still view (and review) a past event they attended.
-      where: { id: eventId, status: { in: APPROVED_EVENT_STATUSES }, visibility: Visibility.PUBLIC },
+      where: {
+        id: eventId,
+        kind: EventKind.HOST_EVENT,
+        status: { in: APPROVED_EVENT_STATUSES },
+        visibility: Visibility.PUBLIC,
+      },
       select: {
         id: true,
         title: true,
@@ -1007,7 +1015,10 @@ export class EventsService {
   async saveEvent(eventId: string, firebaseUid: string) {
     const [user, event] = await Promise.all([
       this.prisma.user.findUnique({ where: { firebaseUid }, select: { id: true } }),
-      this.prisma.event.findUnique({ where: { id: eventId, status: EventStatus.PUBLISHED }, select: { id: true } }),
+      this.prisma.event.findUnique({
+        where: { id: eventId, kind: EventKind.HOST_EVENT, status: EventStatus.PUBLISHED },
+        select: { id: true },
+      }),
     ]);
     if (!user) throw new NotFoundException('User not found');
     if (!event) throw new NotFoundException('Event not found');
@@ -1035,9 +1046,10 @@ export class EventsService {
     const user = await this.prisma.user.findUnique({ where: { firebaseUid }, select: { id: true } });
     if (!user) throw new NotFoundException('User not found');
 
+    const where = { userId: user.id, event: { kind: EventKind.HOST_EVENT } };
     const [rows, total] = await Promise.all([
       this.prisma.savedEvent.findMany({
-        where: { userId: user.id },
+        where,
         include: {
           event: {
             select: {
@@ -1061,7 +1073,7 @@ export class EventsService {
         skip: (page - 1) * limit,
         take: limit,
       }),
-      this.prisma.savedEvent.count({ where: { userId: user.id } }),
+      this.prisma.savedEvent.count({ where }),
     ]);
 
     const data = await Promise.all(
@@ -1088,7 +1100,7 @@ export class EventsService {
       include: { hostProfile: { select: { userId: true } } },
     });
     if (!event) throw new NotFoundException('Event not found');
-    if (event.hostProfile.userId !== userId)
+    if (event.kind === EventKind.TICKETED_ONLY || !event.hostProfile || event.hostProfile.userId !== userId)
       throw new ForbiddenException('You do not own this event');
     if (event.status !== EventStatus.DRAFT)
       throw new BadRequestException('Only DRAFT events can be deleted');
@@ -1100,6 +1112,7 @@ export class EventsService {
     const event = await this.prisma.event.findUnique({
       where: { id: eventId },
       select: {
+        kind: true,
         platformFeeWaived: true,
         hostProfile: {
           select: {
@@ -1113,7 +1126,8 @@ export class EventsService {
         },
       },
     });
-    if (!event) throw new NotFoundException('Event not found');
+    if (!event || event.kind === EventKind.TICKETED_ONLY || !event.hostProfile)
+      throw new NotFoundException('Event not found');
 
     let feeRate = 0;
     if (!event.platformFeeWaived) {
@@ -1162,7 +1176,7 @@ export class EventsService {
 
   async getAvailableOffers(eventId: string, userId: string) {
     const event = await this.prisma.event.findUnique({
-      where: { id: eventId, status: EventStatus.PUBLISHED },
+      where: { id: eventId, kind: EventKind.HOST_EVENT, status: EventStatus.PUBLISHED },
       select: { id: true },
     });
     if (!event) throw new NotFoundException('Event not found');
@@ -1243,6 +1257,34 @@ export class EventsService {
     if (!promo) return null;
     if (promo.maxEvents !== null && promo.eventsApplied >= promo.maxEvents) return null;
     return promo;
+  }
+
+  async getTicketedEventBySlug(slug: string) {
+    const event = await this.prisma.event.findFirst({
+      where: {
+        slug,
+        kind: EventKind.TICKETED_ONLY,
+        status: EventStatus.PUBLISHED,
+      },
+      select: {
+        id: true,
+        slug: true,
+        title: true,
+        description: true,
+        eventDate: true,
+        endDate: true,
+        startTime: true,
+        endTime: true,
+        venueName: true,
+        fullAddress: true,
+        city: true,
+        latitude: true,
+        longitude: true,
+        status: true,
+      },
+    });
+    if (!event) throw new NotFoundException('Event not found');
+    return event;
   }
 
 }

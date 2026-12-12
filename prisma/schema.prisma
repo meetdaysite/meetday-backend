@@ -450,6 +450,8 @@ model HostProfile {
   campaignInterests    SponsorshipInterest[]
   spaceInterests       SpaceInterest[]
   teamMembers          HostTeamMember[]
+  eventEligibilities   CommunityEventEligibility[]
+  couponEligibilities  CommunityCouponEligibility[]
 
   // Requests received from Space Partners wanting to partner with this Community (reverse of
   // spaceInterests, where this Host is the requester).
@@ -1194,8 +1196,9 @@ model Coupon {
   eventId String?
   event   Event?  @relation("EventCoupons", fields: [eventId], references: [id])
 
-  redemptions CouponRedemption[]
-  orderUsages Order[]
+  redemptions           CouponRedemption[]
+  orderUsages           Order[]
+  communityEligibilities CommunityCouponEligibility[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1252,9 +1255,11 @@ model Notification {
 // ─── Events ───────────────────────────────────────────────────────────────────
 
 model Event {
-  id            String  @id @default(uuid())
-  hostProfileId String
+  id            String    @id @default(uuid())
+  kind          EventKind @default(HOST_EVENT)
+  hostProfileId String?
   categoryId    String?
+  slug          String?   @unique
 
   // Basic Info
   title       String?
@@ -1313,7 +1318,7 @@ model Event {
   updatedAt DateTime    @updatedAt
 
   // Relations
-  hostProfile     HostProfile           @relation(fields: [hostProfileId], references: [id])
+  hostProfile     HostProfile?          @relation(fields: [hostProfileId], references: [id])
   category        Category?             @relation(fields: [categoryId], references: [id])
   tickets         EventTicket[]
   media           EventMedia[]
@@ -1326,9 +1331,11 @@ model Event {
   feedPosts       CommunityPost[]       @relation("EventFeedPosts")
   savedBy         SavedEvent[]
   payouts         HostPayout[]
-  feePromoUsages  HostFeePromoUsage[]
-  revisions       EventRevision[]
+  feePromoUsages         HostFeePromoUsage[]
+  revisions              EventRevision[]
+  communityEligibilities CommunityEventEligibility[]
 
+  @@index([kind])
   @@index([hostProfileId])
   @@index([categoryId])
   @@index([eventDate])
@@ -1426,6 +1433,11 @@ model EventRevision {
 }
 
 // ─── Event Enums ──────────────────────────────────────────────────────────────
+
+enum EventKind {
+  HOST_EVENT
+  TICKETED_ONLY
+}
 
 enum EventStatus {
   DRAFT
@@ -1981,6 +1993,10 @@ model Order {
   // Host fee promo applied at order creation
   hostFeePromoId String?
 
+  // Community-code ticketing (nullable; only set for TICKETED_ONLY community orders)
+  communityEligibilityId String?
+  buyerPhone             String?
+
   // Razorpay — nullable until payment is wired in
   razorpayOrderId   String? @unique
   razorpayPaymentId String? @unique
@@ -1992,14 +2008,15 @@ model Order {
   ticketPdfKey  String? // GCS object key of the generated ticket PDF; null until first generated
   invoicePdfKey String? // GCS object key of the generated tax-invoice PDF; null until first generated
 
-  user           User                @relation(fields: [userId], references: [id])
-  event          Event               @relation(fields: [eventId], references: [id])
-  coupon         Coupon?             @relation(fields: [couponId], references: [id])
-  hostFeePromo   HostFeePromo?       @relation(fields: [hostFeePromoId], references: [id])
-  items          OrderItem[]
-  review         EventReview?
-  payoutLineItem HostPayoutLineItem?
-  refunds        Refund[]
+  user                 User                       @relation(fields: [userId], references: [id])
+  event                Event                      @relation(fields: [eventId], references: [id])
+  coupon               Coupon?                    @relation(fields: [couponId], references: [id])
+  hostFeePromo         HostFeePromo?              @relation(fields: [hostFeePromoId], references: [id])
+  communityEligibility CommunityEventEligibility? @relation(fields: [communityEligibilityId], references: [id], onDelete: SetNull)
+  items                OrderItem[]
+  review               EventReview?
+  payoutLineItem       HostPayoutLineItem?
+  refunds              Refund[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2008,7 +2025,48 @@ model Order {
   @@index([eventId])
   @@index([status])
   @@index([couponId])
+  @@index([communityEligibilityId])
   @@map("orders")
+}
+
+// ─── Community Ticketing Eligibility ──────────────────────────────────────────
+
+model CommunityEventEligibility {
+  id            String  @id @default(uuid())
+  eventId       String
+  hostProfileId String
+  communityCode String
+  maxTickets    Int?
+  soldCount     Int     @default(0)
+  isActive      Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  event       Event       @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  hostProfile HostProfile @relation(fields: [hostProfileId], references: [id], onDelete: Cascade)
+  orders      Order[]
+
+  @@unique([eventId, hostProfileId])
+  @@unique([eventId, communityCode])
+  @@index([eventId])
+  @@map("community_event_eligibilities")
+}
+
+// For a TICKETED_ONLY event, a coupon is usable only by linked communities;
+// a coupon with no links is unusable (enforced at checkout later, not now).
+model CommunityCouponEligibility {
+  id            String @id @default(uuid())
+  couponId      String
+  hostProfileId String
+
+  createdAt DateTime @default(now())
+
+  coupon      Coupon      @relation(fields: [couponId], references: [id], onDelete: Cascade)
+  hostProfile HostProfile @relation(fields: [hostProfileId], references: [id], onDelete: Cascade)
+
+  @@unique([couponId, hostProfileId])
+  @@map("community_coupon_eligibilities")
 }
 
 model OrderItem {

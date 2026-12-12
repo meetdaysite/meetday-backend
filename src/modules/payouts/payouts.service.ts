@@ -51,6 +51,7 @@ export class PayoutsService {
       where: { id: eventId },
       select: {
         id: true,
+        kind: true,
         title: true,
         eventDate: true,
         endDate: true,
@@ -72,6 +73,10 @@ export class PayoutsService {
     });
 
     if (!event) throw new NotFoundException(`Event ${eventId} not found`);
+    if (event.kind === 'TICKETED_ONLY' || !event.hostProfileId) {
+      this.logger.log(`Event ${eventId} is ${event.kind} — skipping host payout computation`);
+      return null;
+    }
 
     if (!event.eventDate) {
       this.logger.warn(`Event ${eventId} has no eventDate — skipping payout computation`);

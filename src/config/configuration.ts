@@ -76,5 +76,9 @@ export default () => {
       graceDays: env.MEDIA_GC_GRACE_DAYS,
       maxDeletesPerRun: env.MEDIA_GC_MAX_DELETES_PER_RUN,
     },
+    reservedEventSlugs: (env.RESERVED_EVENT_SLUGS ?? '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
   };
 };

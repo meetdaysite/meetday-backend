@@ -9,7 +9,7 @@ import {
 import { InjectQueue } from '@nestjs/bull';
 import { Queue } from 'bull';
 import { ConfigService } from '@nestjs/config';
-import { Prisma, SponsorshipStatus } from '@prisma/client';
+import { EventKind, EventStatus, OrderStatus, Prisma, SponsorshipStatus, Visibility } from '@prisma/client';
 import * as crypto from 'crypto';
 import * as firebaseAdmin from 'firebase-admin';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -30,6 +30,13 @@ import { UpdateCategoryDto } from './dto/update-category.dto';
 import { CreateInterestDto } from './dto/create-interest.dto';
 import { UpdateInterestDto } from './dto/update-interest.dto';
 import { ListEventsQueryDto } from './dto/list-events-query.dto';
+import { CreateAdminEventDto } from './dto/create-admin-event.dto';
+import {
+  AddEventEligibilityDto,
+  SetCouponCommunitiesDto,
+  UpdateEventEligibilityDto,
+} from './dto/community-eligibility.dto';
+import { ListTicketedEventOrdersQueryDto } from './dto/ticketed-event-reports.dto';
 import { ListSponsorshipsQueryDto } from './dto/list-sponsorships-query.dto';
 import { ListCampaignsQueryDto } from './dto/list-campaigns-query.dto';
 import { UpdateAdminCampaignDto } from './dto/update-admin-campaign.dto';
@@ -79,7 +86,59 @@ import {
   EventChanges,
   VenueMateriality,
 } from '../events/event-changes.util';
-import { APPROVED_EVENT_STATUSES } from '../events/event-time.util';
+import { APPROVED_EVENT_STATUSES, parseTimeOfDay } from '../events/event-time.util';
+
+const COMMUNITY_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const COMMUNITY_CODE_LENGTH = 8;
+
+const DEFAULT_RESERVED_EVENT_SLUGS = new Set([
+  // Top-level routes in meetday-frontend/src/app
+  'api',
+  'attendee',
+  'brand',
+  'communities',
+  'community',
+  'events',
+  'experiences',
+  'explore',
+  'forbidden',
+  'orders',
+  'space',
+  'spaces',
+  // Platform / auth / system paths
+  'admin',
+  'login',
+  'signup',
+  'logout',
+  'register',
+  'auth',
+  'oauth',
+  'callback',
+  'verify',
+  'profile',
+  'settings',
+  'dashboard',
+  'onboarding',
+  'support',
+  'help',
+  'about',
+  'terms',
+  'privacy',
+  'pricing',
+  'contact',
+  'search',
+  'scan',
+  'tickets',
+  'ticketed',
+  'checkout',
+  'payments',
+  'health',
+  'static',
+  'assets',
+  'public',
+  'app',
+  'www',
+]);
 import { TeamAccessService } from '../../common/team-access/team-access.service';
 
 @Injectable()
@@ -101,7 +160,7 @@ export class AdminService {
     private readonly sponsorshipReportPdfService: SponsorshipReportPdfService,
     private readonly teamAccessService: TeamAccessService,
     private readonly cryptoService: CryptoService,
-  ) {}
+  ) { }
 
   async listAdmins(query: ListAdminsQueryDto) {
     const page = query.page ?? 1;
@@ -119,12 +178,12 @@ export class AdminService {
     const where: any = query.role
       ? { OR: [{ role: { name: query.role } }, { adminRole: { name: query.role } }, { pendingAdminRole: { name: query.role } }] }
       : {
-          OR: [
-            { role: { name: { in: ADMIN_ROLES } } },
-            { adminRoleId: { not: null } },
-            { pendingAdminRoleId: { not: null } },
-          ],
-        };
+        OR: [
+          { role: { name: { in: ADMIN_ROLES } } },
+          { adminRoleId: { not: null } },
+          { pendingAdminRoleId: { not: null } },
+        ],
+      };
 
     if (query.isActive !== undefined) where.isActive = query.isActive;
 
@@ -597,6 +656,30 @@ export class AdminService {
       throw new BadRequestException('validFrom must be before validUntil');
     }
 
+    if (dto.forTicketedEvent && !dto.eventId) {
+      throw new BadRequestException('eventId is required for ticketed event coupons');
+    }
+
+    let linkedEvent: { id: string; kind: EventKind; tickets: Array<{ price: Prisma.Decimal }> } | null = null;
+    if (dto.eventId) {
+      linkedEvent = await this.prisma.event.findUnique({
+        where: { id: dto.eventId },
+        select: {
+          id: true,
+          kind: true,
+          tickets: { select: { price: true } },
+        },
+      });
+      if (!linkedEvent) {
+        throw new NotFoundException('Event not found');
+      }
+      if (dto.forTicketedEvent && linkedEvent.kind !== EventKind.TICKETED_ONLY) {
+        throw new BadRequestException('Selected event must be a Ticketed Event');
+      }
+
+      this.validateEventCouponDiscount(dto.discountType, dto.discountValue, linkedEvent);
+    }
+
     const coupon = await this.prisma.coupon.create({
       data: {
         code: dto.code,
@@ -614,14 +697,46 @@ export class AdminService {
         eventId: dto.eventId ?? null,
         createdBy: creatingAdminId,
       },
+      include: {
+        event: { select: { id: true, title: true, kind: true } },
+      },
     });
 
-    // Notify users who saved this event when an event-scoped attendee offer is created
-    if (dto.target === 'ATTENDEE' && dto.eventId) {
+    // Notify users who saved this event when an event-scoped attendee offer is created (host events only)
+    if (dto.target === 'ATTENDEE' && dto.eventId && linkedEvent?.kind === EventKind.HOST_EVENT) {
       void this.notifySavedEventUsers(dto.eventId, coupon.code, dto.description);
     }
 
     return coupon;
+  }
+
+  private validateEventCouponDiscount(
+    discountType: string,
+    discountValue: number,
+    event: { kind: EventKind; tickets: Array<{ price: Prisma.Decimal }> },
+  ) {
+    if (discountType === 'PERCENTAGE') {
+      if (event.kind === EventKind.TICKETED_ONLY && (discountValue < 1 || discountValue > 100)) {
+        throw new BadRequestException('Percentage discount must be between 1 and 100');
+      }
+      if (discountValue <= 0 || discountValue > 100) {
+        throw new BadRequestException('Percentage discount must not exceed 100');
+      }
+      return;
+    }
+
+    if (discountValue <= 0) {
+      throw new BadRequestException('Flat discount must be greater than 0');
+    }
+
+    if (event.tickets.length > 0) {
+      const minTierPrice = Math.min(...event.tickets.map((t) => Number(t.price)));
+      if (discountValue > minTierPrice) {
+        throw new BadRequestException(
+          `Flat discount (₹${discountValue}) cannot exceed the cheapest ticket tier price (₹${minTierPrice})`,
+        );
+      }
+    }
   }
 
   private async notifySavedEventUsers(eventId: string, code: string, description?: string) {
@@ -659,13 +774,15 @@ export class AdminService {
     const where: any = {};
     if (query.target !== undefined) where.target = query.target;
     if (query.isActive !== undefined) where.isActive = query.isActive;
+    if (query.eventId !== undefined) where.eventId = query.eventId;
 
     const [coupons, total] = await Promise.all([
       this.prisma.coupon.findMany({
         where,
         include: {
-          _count: { select: { redemptions: true, orderUsages: true } },
+          _count: { select: { redemptions: true, orderUsages: true, communityEligibilities: true } },
           createdByUser: { select: { id: true, firstName: true, lastName: true, email: true } },
+          event: { select: { id: true, title: true, kind: true } },
         },
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * limit,
@@ -681,8 +798,22 @@ export class AdminService {
     const coupon = await this.prisma.coupon.findUnique({
       where: { id: couponId },
       include: {
-        _count: { select: { redemptions: true, orderUsages: true } },
+        _count: { select: { redemptions: true, orderUsages: true, communityEligibilities: true } },
         createdByUser: { select: { id: true, firstName: true, lastName: true, email: true } },
+        event: { select: { id: true, title: true, kind: true } },
+        communityEligibilities: {
+          include: {
+            hostProfile: {
+              select: {
+                id: true,
+                displayName: true,
+                communityName: true,
+                user: { select: { id: true, firstName: true, lastName: true, email: true } },
+              },
+            },
+          },
+          orderBy: { createdAt: 'asc' },
+        },
         redemptions: {
           orderBy: { createdAt: 'desc' },
           include: {
@@ -730,11 +861,32 @@ export class AdminService {
   }
 
   async updateCoupon(couponId: string, dto: UpdateCouponDto) {
-    const coupon = await this.prisma.coupon.findUnique({ where: { id: couponId } });
+    const coupon = await this.prisma.coupon.findUnique({
+      where: { id: couponId },
+      include: {
+        event: {
+          select: {
+            id: true,
+            kind: true,
+            tickets: { select: { price: true } },
+          },
+        },
+      },
+    });
     if (!coupon) throw new NotFoundException('Coupon not found');
 
-    if (dto.validFrom && dto.validUntil && new Date(dto.validFrom) >= new Date(dto.validUntil)) {
+    const effValidFrom = dto.validFrom ? new Date(dto.validFrom) : coupon.validFrom;
+    const effValidUntil = dto.validUntil ? new Date(dto.validUntil) : coupon.validUntil;
+    if (effValidFrom && effValidUntil && effValidFrom >= effValidUntil) {
       throw new BadRequestException('validFrom must be before validUntil');
+    }
+
+    const effDiscountType = dto.discountType ?? coupon.discountType;
+    const effDiscountValue = dto.discountValue ?? coupon.discountValue;
+    if (coupon.event) {
+      this.validateEventCouponDiscount(effDiscountType, effDiscountValue, coupon.event);
+    } else if (effDiscountType === 'PERCENTAGE' && (effDiscountValue <= 0 || effDiscountValue > 100)) {
+      throw new BadRequestException('Percentage discount must not exceed 100');
     }
 
     if (dto.maxUsages !== undefined && dto.maxUsages < coupon.usageCount) {
@@ -755,6 +907,9 @@ export class AdminService {
         maxDiscountAmount: dto.maxDiscountAmount,
         validFrom: dto.validFrom ? new Date(dto.validFrom) : undefined,
         validUntil: dto.validUntil ? new Date(dto.validUntil) : undefined,
+      },
+      include: {
+        event: { select: { id: true, title: true, kind: true } },
       },
     });
   }
@@ -946,7 +1101,7 @@ export class AdminService {
   // ── Event review ─────────────────────────────────────────────────────────
 
   async listPendingEvents(page: number, limit: number) {
-    const where = { status: 'UNDER_REVIEW' as const };
+    const where = { kind: EventKind.HOST_EVENT, status: 'UNDER_REVIEW' as const };
 
     const [events, total] = await Promise.all([
       this.prisma.event.findMany({
@@ -990,6 +1145,8 @@ export class AdminService {
     });
 
     if (!event) throw new NotFoundException('Event not found');
+    if (event.kind === EventKind.TICKETED_ONLY)
+      throw new BadRequestException('Only host events can be approved through review');
     if (event.status !== 'UNDER_REVIEW')
       throw new BadRequestException('Only events in UNDER_REVIEW status can be approved');
 
@@ -1009,9 +1166,11 @@ export class AdminService {
         'Event is no longer under review — it may have been edited and must be resubmitted',
       );
 
-    await this.syncTotalEventsHosted(event.hostProfileId);
+    if (event.hostProfileId) {
+      await this.syncTotalEventsHosted(event.hostProfileId);
+    }
 
-    const hostUser = event.hostProfile.user;
+    const hostUser = event.hostProfile?.user;
     const eventTitle = event.title ?? 'Untitled';
 
     this.auditLogService.log({
@@ -1023,19 +1182,788 @@ export class AdminService {
       metadata: { eventTitle },
     });
 
-    void this.mailQueue.add('event-approved', {
-      to: hostUser.email,
-      hostName: hostUser.firstName,
-      eventTitle,
-    }).catch((err) => this.logger.error('Failed to queue event-approved mail', err));
-    void this.notificationsService.create(
-      hostUser.id,
-      'event_approved',
-      'Event Approved',
-      `Your event "${eventTitle}" has been approved and is now live.`,
-    ).catch((err) => this.logger.error('Failed to create event_approved notification', err));
+    if (hostUser) {
+      void this.mailQueue.add('event-approved', {
+        to: hostUser.email,
+        hostName: hostUser.firstName,
+        eventTitle,
+      }).catch((err) => this.logger.error('Failed to queue event-approved mail', err));
+      void this.notificationsService.create(
+        hostUser.id,
+        'event_approved',
+        'Event Approved',
+        `Your event "${eventTitle}" has been approved and is now live.`,
+      ).catch((err) => this.logger.error('Failed to create event_approved notification', err));
+    }
 
     return { message: 'Event approved successfully' };
+  }
+
+  async createTicketedEvent(adminId: string, dto: CreateAdminEventDto) {
+    const slug = dto.slug.trim().toLowerCase();
+    if (!/^[a-z0-9-]{3,40}$/.test(slug)) {
+      throw new BadRequestException('Slug must be 3-40 characters of lowercase letters, digits, or hyphens');
+    }
+
+    const extraReserved = this.configService.get<string[]>('reservedEventSlugs') ?? [];
+    if (DEFAULT_RESERVED_EVENT_SLUGS.has(slug) || extraReserved.includes(slug)) {
+      throw new BadRequestException(`Slug "${slug}" is reserved and cannot be used`);
+    }
+
+    if (!parseTimeOfDay(dto.startTime)) {
+      throw new BadRequestException(`Invalid startTime format: "${dto.startTime}"`);
+    }
+    if (!parseTimeOfDay(dto.endTime)) {
+      throw new BadRequestException(`Invalid endTime format: "${dto.endTime}"`);
+    }
+
+    const eventDate = new Date(dto.eventDate);
+    const endDate = dto.endDate ? new Date(dto.endDate) : null;
+    if (endDate && endDate < eventDate) {
+      throw new BadRequestException('endDate cannot be before eventDate');
+    }
+
+    const existingSlug = await this.prisma.event.findUnique({
+      where: { slug },
+      select: { id: true },
+    });
+    if (existingSlug) {
+      throw new ConflictException(`Slug "${slug}" is already in use`);
+    }
+
+    const isFree = dto.tickets.every((t) => t.price === 0);
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      return tx.event.create({
+        data: {
+          kind: EventKind.TICKETED_ONLY,
+          hostProfileId: null,
+          slug,
+          title: dto.title.trim(),
+          description: dto.description?.trim() || null,
+          eventDate,
+          endDate,
+          startTime: dto.startTime.trim(),
+          endTime: dto.endTime.trim(),
+          venueName: dto.venueName.trim(),
+          fullAddress: dto.fullAddress?.trim() || null,
+          city: dto.city.trim(),
+          latitude: dto.latitude ?? null,
+          longitude: dto.longitude ?? null,
+          status: EventStatus.PUBLISHED,
+          visibility: Visibility.PUBLIC,
+          isFree,
+          platformFeeWaived: true,
+          reviewedBy: adminId,
+          reviewedAt: new Date(),
+          tickets: {
+            create: dto.tickets.map((t) => ({
+              name: t.name.trim(),
+              price: t.price,
+              isFree: t.price === 0,
+              totalCapacity: t.totalCapacity,
+              description: t.description?.trim() || null,
+            })),
+          },
+        },
+        include: {
+          tickets: true,
+        },
+      });
+    });
+
+    this.auditLogService.log({
+      actorId: adminId,
+      actorRole: 'ADMIN',
+      action: 'EVENT_CREATED',
+      entityType: 'EVENT',
+      entityId: created.id,
+      metadata: {
+        kind: EventKind.TICKETED_ONLY,
+        slug: created.slug,
+        title: created.title,
+        tierCount: created.tickets.length,
+      },
+    });
+
+    return created;
+  }
+
+  // ── Community Ticketed Event Eligibility & Coupon Community Linking ───────
+
+  private generateCommunityCode(): string {
+    let code = '';
+    for (let i = 0; i < COMMUNITY_CODE_LENGTH; i++) {
+      code += COMMUNITY_CODE_ALPHABET[crypto.randomInt(0, COMMUNITY_CODE_ALPHABET.length)];
+    }
+    return code;
+  }
+
+  private formatEligibilityRow(row: {
+    id: string;
+    eventId: string;
+    hostProfileId: string;
+    communityCode: string;
+    maxTickets: number | null;
+    soldCount: number;
+    isActive: boolean;
+    createdAt: Date;
+    updatedAt: Date;
+    hostProfile: {
+      id: string;
+      displayName: string | null;
+      communityName: string | null;
+      user: { id: string; firstName: string; lastName: string; email: string | null };
+    };
+  }) {
+    return {
+      id: row.id,
+      eventId: row.eventId,
+      hostProfileId: row.hostProfileId,
+      communityName: row.hostProfile.communityName || row.hostProfile.displayName || 'Unnamed Community',
+      communityCode: row.communityCode,
+      maxTickets: row.maxTickets,
+      soldCount: row.soldCount,
+      isActive: row.isActive,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      hostProfile: row.hostProfile,
+    };
+  }
+
+  async addEventEligibility(eventId: string, dto: AddEventEligibilityDto) {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: { id: true, kind: true },
+    });
+    if (!event) throw new NotFoundException('Event not found');
+    if (event.kind !== EventKind.TICKETED_ONLY) {
+      throw new BadRequestException('Eligibility can only be configured for Ticketed Events');
+    }
+
+    const uniqueHostIds = [...new Set(dto.hostProfileIds)];
+    const hosts = await this.prisma.hostProfile.findMany({
+      where: { id: { in: uniqueHostIds } },
+      select: { id: true },
+    });
+    if (hosts.length !== uniqueHostIds.length) {
+      throw new BadRequestException('One or more community (hostProfileId) IDs do not exist');
+    }
+
+    const existing = await this.prisma.communityEventEligibility.findMany({
+      where: { eventId },
+      select: { hostProfileId: true, communityCode: true },
+    });
+    const existingHostSet = new Set(existing.map((e) => e.hostProfileId));
+    const usedCodes = new Set(existing.map((e) => e.communityCode));
+
+    const toCreate = uniqueHostIds.filter((id) => !existingHostSet.has(id));
+    if (toCreate.length === 0) {
+      return [];
+    }
+
+    const createdRows = [];
+    for (const hostProfileId of toCreate) {
+      let created = null;
+      for (let attempt = 0; attempt < 15; attempt++) {
+        let code = this.generateCommunityCode();
+        while (usedCodes.has(code)) {
+          code = this.generateCommunityCode();
+        }
+        usedCodes.add(code);
+
+        try {
+          created = await this.prisma.communityEventEligibility.create({
+            data: {
+              eventId,
+              hostProfileId,
+              communityCode: code,
+              maxTickets: dto.maxTickets ?? null,
+              isActive: true,
+            },
+            include: {
+              hostProfile: {
+                select: {
+                  id: true,
+                  displayName: true,
+                  communityName: true,
+                  user: { select: { id: true, firstName: true, lastName: true, email: true } },
+                },
+              },
+            },
+          });
+          break;
+        } catch (err) {
+          if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      if (!created) {
+        throw new ConflictException('Failed to generate a unique community code; please try again');
+      }
+      createdRows.push(this.formatEligibilityRow(created));
+    }
+
+    return createdRows;
+  }
+
+  async listEventEligibility(eventId: string) {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: { id: true, kind: true },
+    });
+    if (!event) throw new NotFoundException('Event not found');
+    if (event.kind !== EventKind.TICKETED_ONLY) {
+      throw new BadRequestException('Eligibility is only available for Ticketed Events');
+    }
+
+    const rows = await this.prisma.communityEventEligibility.findMany({
+      where: { eventId },
+      include: {
+        hostProfile: {
+          select: {
+            id: true,
+            displayName: true,
+            communityName: true,
+            user: { select: { id: true, firstName: true, lastName: true, email: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return rows.map((r) => this.formatEligibilityRow(r));
+  }
+
+  async updateEventEligibility(eventId: string, eligibilityId: string, dto: UpdateEventEligibilityDto) {
+    const existing = await this.prisma.communityEventEligibility.findFirst({
+      where: { id: eligibilityId, eventId },
+      include: { event: { select: { kind: true } } },
+    });
+    if (!existing) throw new NotFoundException('Eligibility record not found');
+    if (existing.event.kind !== EventKind.TICKETED_ONLY) {
+      throw new BadRequestException('Eligibility can only be updated for Ticketed Events');
+    }
+
+    if (dto.maxTickets !== undefined && dto.maxTickets !== null && dto.maxTickets < existing.soldCount) {
+      throw new BadRequestException(
+        `maxTickets (${dto.maxTickets}) cannot be set below current soldCount (${existing.soldCount})`,
+      );
+    }
+
+    const updated = await this.prisma.communityEventEligibility.update({
+      where: { id: eligibilityId },
+      data: {
+        ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+        ...(dto.maxTickets !== undefined ? { maxTickets: dto.maxTickets } : {}),
+      },
+      include: {
+        hostProfile: {
+          select: {
+            id: true,
+            displayName: true,
+            communityName: true,
+            user: { select: { id: true, firstName: true, lastName: true, email: true } },
+          },
+        },
+      },
+    });
+
+    return this.formatEligibilityRow(updated);
+  }
+
+  async regenerateEligibilityCode(eventId: string, eligibilityId: string) {
+    const existing = await this.prisma.communityEventEligibility.findFirst({
+      where: { id: eligibilityId, eventId },
+      include: { event: { select: { kind: true } } },
+    });
+    if (!existing) throw new NotFoundException('Eligibility record not found');
+    if (existing.event.kind !== EventKind.TICKETED_ONLY) {
+      throw new BadRequestException('Codes can only be regenerated for Ticketed Events');
+    }
+
+    for (let attempt = 0; attempt < 15; attempt++) {
+      const nextCode = this.generateCommunityCode();
+      if (nextCode === existing.communityCode) continue;
+
+      try {
+        const updated = await this.prisma.communityEventEligibility.update({
+          where: { id: eligibilityId },
+          data: { communityCode: nextCode },
+          include: {
+            hostProfile: {
+              select: {
+                id: true,
+                displayName: true,
+                communityName: true,
+                user: { select: { id: true, firstName: true, lastName: true, email: true } },
+              },
+            },
+          },
+        });
+        return this.formatEligibilityRow(updated);
+      } catch (err) {
+        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw new ConflictException('Failed to generate a unique community code; please try again');
+  }
+
+  // For a TICKETED_ONLY event, a coupon is usable only by linked communities;
+  // a coupon with no links is unusable (enforced at checkout later, not now).
+  async setCouponCommunities(couponId: string, dto: SetCouponCommunitiesDto) {
+    const coupon = await this.prisma.coupon.findUnique({
+      where: { id: couponId },
+      include: {
+        event: { select: { id: true, kind: true } },
+      },
+    });
+    if (!coupon) throw new NotFoundException('Coupon not found');
+    if (!coupon.event || coupon.event.kind !== EventKind.TICKETED_ONLY) {
+      throw new BadRequestException('Community linking is only allowed for coupons tied to a Ticketed Event');
+    }
+
+    const uniqueHostIds = [...new Set(dto.hostProfileIds)];
+    if (uniqueHostIds.length > 0) {
+      const eligible = await this.prisma.communityEventEligibility.findMany({
+        where: {
+          eventId: coupon.event.id,
+          hostProfileId: { in: uniqueHostIds },
+        },
+        select: { hostProfileId: true },
+      });
+      const eligibleSet = new Set(eligible.map((e) => e.hostProfileId));
+      const ineligible = uniqueHostIds.filter((id) => !eligibleSet.has(id));
+      if (ineligible.length > 0) {
+        throw new BadRequestException(
+          'All linked communities must already be eligible for this coupon’s Ticketed Event',
+        );
+      }
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.communityCouponEligibility.deleteMany({ where: { couponId } });
+      if (uniqueHostIds.length > 0) {
+        await tx.communityCouponEligibility.createMany({
+          data: uniqueHostIds.map((hostProfileId) => ({ couponId, hostProfileId })),
+        });
+      }
+    });
+
+    return this.getCouponCommunities(couponId);
+  }
+
+  async getCouponCommunities(couponId: string) {
+    const coupon = await this.prisma.coupon.findUnique({
+      where: { id: couponId },
+      select: { id: true, eventId: true },
+    });
+    if (!coupon) throw new NotFoundException('Coupon not found');
+
+    const links = await this.prisma.communityCouponEligibility.findMany({
+      where: { couponId },
+      include: {
+        hostProfile: {
+          select: {
+            id: true,
+            displayName: true,
+            communityName: true,
+            user: { select: { id: true, firstName: true, lastName: true, email: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    return {
+      couponId: coupon.id,
+      eventId: coupon.eventId,
+      communities: links.map((l) => ({
+        id: l.id,
+        hostProfileId: l.hostProfileId,
+        communityName: l.hostProfile.communityName || l.hostProfile.displayName || 'Unnamed Community',
+        displayName: l.hostProfile.displayName,
+        email: l.hostProfile.user.email,
+      })),
+    };
+  }
+
+  private roundMoney(value: unknown): number {
+    return Math.round(Number(value ?? 0) * 100) / 100;
+  }
+
+  private escapeCsvCell(value: unknown): string {
+    if (value === null || value === undefined) return '""';
+    let str = String(value);
+    if (typeof value === 'string' && /^[\s\u0009\u000D]*[=+\-@\t\r]/.test(str)) {
+      str = `'${str}`;
+    }
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+
+  private async assertTicketedOnlyEvent(eventId: string) {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: { id: true, title: true, kind: true, slug: true },
+    });
+    if (!event) throw new NotFoundException('Event not found');
+    if (event.kind !== EventKind.TICKETED_ONLY) {
+      throw new BadRequestException('This endpoint is only available for Ticketed Events');
+    }
+    return event;
+  }
+
+  async getTicketedEventCommunityReports(eventId: string) {
+    const event = await this.assertTicketedOnlyEvent(eventId);
+
+    const [eligibilities, orderTotalsByCommunity, couponGroups, tierGroups, attendeeGroups] =
+      await Promise.all([
+        this.prisma.communityEventEligibility.findMany({
+          where: { eventId },
+          include: {
+            hostProfile: {
+              select: { id: true, communityName: true, displayName: true },
+            },
+          },
+          orderBy: [{ createdAt: 'asc' }],
+        }),
+        this.prisma.order.groupBy({
+          by: ['communityEligibilityId'],
+          where: { eventId, status: OrderStatus.CONFIRMED },
+          _sum: { subtotal: true, discountAmount: true, totalAmount: true },
+          _count: { _all: true },
+        }),
+        this.prisma.order.groupBy({
+          by: ['communityEligibilityId', 'couponId'],
+          where: { eventId, status: OrderStatus.CONFIRMED, couponId: { not: null } },
+          _count: { _all: true },
+        }),
+        this.prisma.$queryRaw<
+          Array<{
+            communityEligibilityId: string | null;
+            tierName: string;
+            quantity: bigint | number;
+          }>
+        >`
+          SELECT
+            o."communityEligibilityId" AS "communityEligibilityId",
+            et.name AS "tierName",
+            COALESCE(SUM(oi.quantity), 0)::bigint AS "quantity"
+          FROM order_items oi
+          INNER JOIN orders o ON o.id = oi."orderId"
+          INNER JOIN event_tickets et ON et.id = oi."ticketId"
+          WHERE o."eventId" = ${eventId}
+            AND o.status::text = 'CONFIRMED'
+          GROUP BY o."communityEligibilityId", et.name
+          ORDER BY et.name ASC
+        `,
+        this.prisma.$queryRaw<
+          Array<{
+            communityEligibilityId: string | null;
+            issued: bigint | number;
+            scannedCount: bigint | number;
+          }>
+        >`
+          SELECT
+            o."communityEligibilityId" AS "communityEligibilityId",
+            COUNT(oa.id) FILTER (WHERE oa."cancelledAt" IS NULL)::bigint AS "issued",
+            COUNT(oa.id) FILTER (WHERE oa."cancelledAt" IS NULL AND oa."checkedInAt" IS NOT NULL)::bigint AS "scannedCount"
+          FROM order_attendees oa
+          INNER JOIN order_items oi ON oi.id = oa."orderItemId"
+          INNER JOIN orders o ON o.id = oi."orderId"
+          WHERE o."eventId" = ${eventId}
+            AND o.status::text = 'CONFIRMED'
+          GROUP BY o."communityEligibilityId"
+        `,
+      ]);
+
+    const couponIds = Array.from(
+      new Set(couponGroups.map((g) => g.couponId).filter((id): id is string => Boolean(id))),
+    );
+    const coupons =
+      couponIds.length > 0
+        ? await this.prisma.coupon.findMany({
+          where: { id: { in: couponIds } },
+          select: { id: true, code: true },
+        })
+        : [];
+    const couponCodeById = new Map(coupons.map((c) => [c.id, c.code]));
+
+    const UNATTRIBUTED_KEY = '__UNATTRIBUTED__';
+    const keyFor = (id: string | null | undefined) => id ?? UNATTRIBUTED_KEY;
+
+    const orderAggMap = new Map(
+      orderTotalsByCommunity.map((row) => [
+        keyFor(row.communityEligibilityId),
+        {
+          grossAmount: this.roundMoney(row._sum.subtotal),
+          discountGiven: this.roundMoney(row._sum.discountAmount),
+          netAmount: this.roundMoney(row._sum.totalAmount),
+          orderCount: row._count._all,
+        },
+      ]),
+    );
+
+    const tierMap = new Map<string, Array<{ tierName: string; quantity: number }>>();
+    for (const row of tierGroups) {
+      const k = keyFor(row.communityEligibilityId);
+      const list = tierMap.get(k) ?? [];
+      list.push({ tierName: row.tierName, quantity: Number(row.quantity ?? 0) });
+      tierMap.set(k, list);
+    }
+
+    const couponMap = new Map<string, Array<{ code: string; count: number }>>();
+    for (const row of couponGroups) {
+      if (!row.couponId) continue;
+      const k = keyFor(row.communityEligibilityId);
+      const list = couponMap.get(k) ?? [];
+      list.push({
+        code: couponCodeById.get(row.couponId) ?? row.couponId,
+        count: row._count._all,
+      });
+      couponMap.set(k, list);
+    }
+    for (const [, list] of couponMap) {
+      list.sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
+    }
+
+    const attendeeMap = new Map(
+      attendeeGroups.map((row) => [
+        keyFor(row.communityEligibilityId),
+        {
+          issued: Number(row.issued ?? 0),
+          scannedCount: Number(row.scannedCount ?? 0),
+        },
+      ]),
+    );
+
+    const buildMetrics = (key: string) => {
+      const orders = orderAggMap.get(key) ?? {
+        grossAmount: 0,
+        discountGiven: 0,
+        netAmount: 0,
+        orderCount: 0,
+      };
+      const ticketsByTier = tierMap.get(key) ?? [];
+      const totalTickets = ticketsByTier.reduce((sum, item) => sum + item.quantity, 0);
+      const couponsUsed = couponMap.get(key) ?? [];
+      const attendees = attendeeMap.get(key) ?? { issued: 0, scannedCount: 0 };
+      return {
+        ticketsByTier,
+        totalTickets,
+        grossAmount: orders.grossAmount,
+        discountGiven: orders.discountGiven,
+        netAmount: orders.netAmount,
+        orderCount: orders.orderCount,
+        couponsUsed,
+        issued: attendees.issued,
+        scannedCount: attendees.scannedCount,
+      };
+    };
+
+    const communities = eligibilities.map((el) => ({
+      eligibilityId: el.id,
+      hostProfileId: el.hostProfileId,
+      communityName: el.hostProfile.communityName || el.hostProfile.displayName || 'Unnamed Community',
+      communityCode: el.communityCode,
+      isActive: el.isActive,
+      maxTickets: el.maxTickets,
+      soldCount: el.soldCount,
+      ...buildMetrics(el.id),
+    }));
+
+    const unattributed = {
+      eligibilityId: null as string | null,
+      hostProfileId: null as string | null,
+      communityName: 'Unattributed / direct',
+      communityCode: null as string | null,
+      isActive: true,
+      maxTickets: null as number | null,
+      soldCount: 0,
+      ...buildMetrics(UNATTRIBUTED_KEY),
+    };
+
+    const allRows = [...communities, unattributed];
+    const totals = {
+      totalTickets: allRows.reduce((sum, r) => sum + r.totalTickets, 0),
+      grossAmount: this.roundMoney(allRows.reduce((sum, r) => sum + r.grossAmount, 0)),
+      discountGiven: this.roundMoney(allRows.reduce((sum, r) => sum + r.discountGiven, 0)),
+      netAmount: this.roundMoney(allRows.reduce((sum, r) => sum + r.netAmount, 0)),
+      orderCount: allRows.reduce((sum, r) => sum + r.orderCount, 0),
+      issued: allRows.reduce((sum, r) => sum + r.issued, 0),
+      scannedCount: allRows.reduce((sum, r) => sum + r.scannedCount, 0),
+    };
+
+    return {
+      eventId: event.id,
+      eventTitle: event.title,
+      communities,
+      unattributed,
+      totals,
+    };
+  }
+
+  async getTicketedEventOrders(eventId: string, query: ListTicketedEventOrdersQueryDto) {
+    const event = await this.assertTicketedOnlyEvent(eventId);
+    const communityFilter = query.community ?? query.eligibilityId;
+
+    const where: Prisma.OrderWhereInput = { eventId };
+    if (communityFilter) {
+      where.communityEligibilityId =
+        communityFilter === 'UNATTRIBUTED' ? null : communityFilter;
+    }
+    if (query.status) {
+      where.status = query.status;
+    }
+
+    const select = {
+      id: true,
+      bookingId: true,
+      status: true,
+      subtotal: true,
+      discountAmount: true,
+      totalAmount: true,
+      buyerPhone: true,
+      communityEligibilityId: true,
+      createdAt: true,
+      confirmedAt: true,
+      user: {
+        select: { firstName: true, lastName: true, email: true, phone: true },
+      },
+      coupon: {
+        select: { code: true },
+      },
+      communityEligibility: {
+        select: {
+          id: true,
+          communityCode: true,
+          hostProfile: { select: { communityName: true, displayName: true } },
+        },
+      },
+      items: {
+        select: {
+          quantity: true,
+          ticket: { select: { name: true } },
+        },
+      },
+    } satisfies Prisma.OrderSelect;
+
+    const mapOrder = (order: any) => {
+      const buyerName =
+        [order.user?.firstName, order.user?.lastName].filter(Boolean).join(' ').trim() ||
+        order.user?.email ||
+        'Unknown';
+      const ticketsByTier = (order.items ?? []).map((item: any) => ({
+        tierName: item.ticket?.name ?? 'Ticket',
+        quantity: item.quantity,
+      }));
+      const totalTickets = ticketsByTier.reduce((sum: number, t: any) => sum + t.quantity, 0);
+      const communityName = order.communityEligibility
+        ? order.communityEligibility.hostProfile?.communityName ||
+        order.communityEligibility.hostProfile?.displayName ||
+        'Unnamed Community'
+        : 'Unattributed / direct';
+
+      return {
+        id: order.id,
+        bookingId: order.bookingId,
+        buyerName,
+        buyerEmail: order.user?.email ?? '',
+        buyerPhone: order.buyerPhone ?? order.user?.phone ?? null,
+        communityEligibilityId: order.communityEligibilityId,
+        communityName,
+        communityCode: order.communityEligibility?.communityCode ?? null,
+        ticketsByTier,
+        totalTickets,
+        couponCode: order.coupon?.code ?? null,
+        grossAmount: this.roundMoney(order.subtotal),
+        discountAmount: this.roundMoney(order.discountAmount),
+        amountPaid: this.roundMoney(order.totalAmount),
+        status: order.status,
+        createdAt: order.createdAt,
+        confirmedAt: order.confirmedAt,
+      };
+    };
+
+    if (query.format === 'csv') {
+      const allOrders = await this.prisma.order.findMany({
+        where,
+        select,
+        orderBy: { createdAt: 'desc' },
+      });
+      const rows = allOrders.map(mapOrder);
+      const header = [
+        'Booking ID',
+        'Buyer Name',
+        'Email',
+        'Phone',
+        'Community',
+        'Community Code',
+        'Tickets By Tier',
+        'Total Tickets',
+        'Coupon Code',
+        'Gross Amount',
+        'Discount',
+        'Amount Paid',
+        'Status',
+        'Created At',
+      ];
+      const csvRows = [
+        header,
+        ...rows.map((r) => [
+          r.bookingId,
+          r.buyerName,
+          r.buyerEmail,
+          r.buyerPhone ?? '',
+          r.communityName,
+          r.communityCode ?? '',
+          r.ticketsByTier.map((t: { tierName: string; quantity: number }) => `${t.tierName} x${t.quantity}`).join('; '),
+          r.totalTickets,
+          r.couponCode ?? '',
+          r.grossAmount,
+          r.discountAmount,
+          r.amountPaid,
+          r.status,
+          r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt),
+        ]),
+      ];
+      const csv = csvRows
+        .map((line) => line.map((v) => this.escapeCsvCell(v)).join(','))
+        .join('\n');
+
+      return {
+        format: 'csv' as const,
+        filename: `${event.slug || event.id}-orders.csv`,
+        csv,
+      };
+    }
+
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const [orders, total] = await Promise.all([
+      this.prisma.order.findMany({
+        where,
+        select,
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      this.prisma.order.count({ where }),
+    ]);
+
+    return {
+      orders: orders.map(mapOrder),
+      total,
+      page,
+      limit,
+    };
   }
 
   async listAllEvents(query: ListEventsQueryDto) {
@@ -1043,6 +1971,7 @@ export class AdminService {
     const limit = query.limit ?? 20;
 
     const where: any = {};
+    if (query.kind) where.kind = query.kind;
     if (query.status) where.status = query.status;
     if (query.city) where.city = { contains: query.city, mode: 'insensitive' };
     if (query.hostProfileId) where.hostProfileId = query.hostProfileId;
@@ -1053,6 +1982,8 @@ export class AdminService {
         where,
         select: {
           id: true,
+          kind: true,
+          slug: true,
           title: true,
           status: true,
           eventType: true,
@@ -1118,6 +2049,8 @@ export class AdminService {
     });
 
     if (!event) throw new NotFoundException('Event not found');
+    if (event.kind === EventKind.TICKETED_ONLY)
+      throw new BadRequestException('Only host events can be rejected through review');
     if (event.status !== 'UNDER_REVIEW')
       throw new BadRequestException('Only events in UNDER_REVIEW status can be rejected');
 
@@ -1137,7 +2070,7 @@ export class AdminService {
         'Event is no longer under review — it may have been edited and must be resubmitted',
       );
 
-    const hostUser = event.hostProfile.user;
+    const hostUser = event.hostProfile?.user;
     const eventTitle = event.title ?? 'Untitled';
 
     this.auditLogService.log({
@@ -1149,18 +2082,20 @@ export class AdminService {
       metadata: { eventTitle, remark: dto.remark },
     });
 
-    void this.mailQueue.add('event-rejected', {
-      to: hostUser.email,
-      hostName: hostUser.firstName,
-      eventTitle,
-      remark: dto.remark,
-    }).catch((err) => this.logger.error('Failed to queue event-rejected mail', err));
-    void this.notificationsService.create(
-      hostUser.id,
-      'event_rejected',
-      'Event Not Approved',
-      `Your event "${eventTitle}" was not approved. Remark: ${dto.remark}`,
-    ).catch((err) => this.logger.error('Failed to create event_rejected notification', err));
+    if (hostUser) {
+      void this.mailQueue.add('event-rejected', {
+        to: hostUser.email,
+        hostName: hostUser.firstName,
+        eventTitle,
+        remark: dto.remark,
+      }).catch((err) => this.logger.error('Failed to queue event-rejected mail', err));
+      void this.notificationsService.create(
+        hostUser.id,
+        'event_rejected',
+        'Event Not Approved',
+        `Your event "${eventTitle}" was not approved. Remark: ${dto.remark}`,
+      ).catch((err) => this.logger.error('Failed to create event_rejected notification', err));
+    }
 
     return { message: 'Event rejected successfully' };
   }
@@ -1168,7 +2103,7 @@ export class AdminService {
   // ── Event revisions (edits to already-published events) ────────────────────
 
   async listPendingRevisions(page: number, limit: number) {
-    const where = { status: 'PENDING' as const };
+    const where = { status: 'PENDING' as const, event: { kind: EventKind.HOST_EVENT } };
 
     const [revisions, total] = await Promise.all([
       this.prisma.eventRevision.findMany({
@@ -1248,8 +2183,8 @@ export class AdminService {
       ),
       changes.media
         ? Promise.all(
-            changes.media.map(async (m) => ({ ...m, url: await this.storageService.getPresignedDownloadUrl(m.key) })),
-          )
+          changes.media.map(async (m) => ({ ...m, url: await this.storageService.getPresignedDownloadUrl(m.key) })),
+        )
         : Promise.resolve(undefined),
     ]);
 
@@ -1312,15 +2247,17 @@ export class AdminService {
       metadata: { revisionId: revision.id, touchesVenue: revision.touchesVenue, materiality },
     });
 
-    void this.notificationsService
-      .create(
-        event.hostProfile.user.id,
-        'event_changes_approved',
-        'Your changes are live',
-        `Your updates to "${eventTitle}" have been approved and are now live.`,
-        { eventId },
-      )
-      .catch((err) => this.logger.error('Failed to create event_changes_approved notification', err));
+    if (event.kind !== EventKind.TICKETED_ONLY && event.hostProfile?.user) {
+      void this.notificationsService
+        .create(
+          event.hostProfile.user.id,
+          'event_changes_approved',
+          'Your changes are live',
+          `Your updates to "${eventTitle}" have been approved and are now live.`,
+          { eventId },
+        )
+        .catch((err) => this.logger.error('Failed to create event_changes_approved notification', err));
+    }
 
     if (revision.touchesVenue && materiality)
       await this.fanOutVenueChangeNotice(eventId, eventTitle, changes, materiality);
@@ -1337,7 +2274,7 @@ export class AdminService {
 
     const event = await this.prisma.event.findUnique({
       where: { id: eventId },
-      select: { title: true, hostProfile: { select: { user: { select: { id: true } } } } },
+      select: { kind: true, title: true, hostProfile: { select: { user: { select: { id: true } } } } },
     });
     if (!event) throw new NotFoundException('Event not found');
 
@@ -1357,15 +2294,17 @@ export class AdminService {
       metadata: { revisionId: revision.id, remark: dto.remark },
     });
 
-    void this.notificationsService
-      .create(
-        event.hostProfile.user.id,
-        'event_changes_rejected',
-        'Changes not approved',
-        `Your updates to "${eventTitle}" were not approved. Remark: ${dto.remark}`,
-        { eventId },
-      )
-      .catch((err) => this.logger.error('Failed to create event_changes_rejected notification', err));
+    if (event.kind !== EventKind.TICKETED_ONLY && event.hostProfile?.user) {
+      void this.notificationsService
+        .create(
+          event.hostProfile.user.id,
+          'event_changes_rejected',
+          'Changes not approved',
+          `Your updates to "${eventTitle}" were not approved. Remark: ${dto.remark}`,
+          { eventId },
+        )
+        .catch((err) => this.logger.error('Failed to create event_changes_rejected notification', err));
+    }
 
     return { message: 'Revision rejected' };
   }
@@ -1484,11 +2423,11 @@ export class AdminService {
       }
     });
 
-    if (event.status === 'PUBLISHED') {
+    if (event.status === 'PUBLISHED' && event.kind !== EventKind.TICKETED_ONLY && event.hostProfileId) {
       await this.syncTotalEventsHosted(event.hostProfileId);
     }
 
-    const hostUser = event.hostProfile.user;
+    const hostUser = event.hostProfile?.user;
     const eventTitle = event.title ?? 'Untitled';
 
     this.auditLogService.log({
@@ -1500,22 +2439,24 @@ export class AdminService {
       metadata: { eventTitle, reason: dto.reason, pendingOrdersCancelled: pendingOrders.length },
     });
 
-    void this.mailQueue
-      .add('event-force-cancelled', {
-        to: hostUser.email,
-        hostName: hostUser.firstName,
-        eventTitle,
-        reason: dto.reason,
-      })
-      .catch((err) => this.logger.error('Failed to queue event-force-cancelled mail', err));
-    void this.notificationsService
-      .create(
-        hostUser.id,
-        'event_force_cancelled',
-        'Event Cancelled by Admin',
-        `Your event "${eventTitle}" has been cancelled by the platform team.`,
-      )
-      .catch((err) => this.logger.error('Failed to create event_force_cancelled notification', err));
+    if (event.kind !== EventKind.TICKETED_ONLY && hostUser) {
+      void this.mailQueue
+        .add('event-force-cancelled', {
+          to: hostUser.email,
+          hostName: hostUser.firstName,
+          eventTitle,
+          reason: dto.reason,
+        })
+        .catch((err) => this.logger.error('Failed to queue event-force-cancelled mail', err));
+      void this.notificationsService
+        .create(
+          hostUser.id,
+          'event_force_cancelled',
+          'Event Cancelled by Admin',
+          `Your event "${eventTitle}" has been cancelled by the platform team.`,
+        )
+        .catch((err) => this.logger.error('Failed to create event_force_cancelled notification', err));
+    }
 
     // Fan out refunds for all paid confirmed orders
     void this.fanOutEventCancellationRefunds(eventId, adminId);
@@ -1709,8 +2650,8 @@ export class AdminService {
       proposal.imageKey ? this.storageService.getPresignedDownloadUrl(proposal.imageKey) : null,
       proposal.docKey
         ? this.storageService.getPresignedDownloadUrl(proposal.docKey, {
-            downloadFilename: proposal.docName ?? 'proposal-document',
-          })
+          downloadFilename: proposal.docName ?? 'proposal-document',
+        })
         : null,
     ]);
 
@@ -1724,8 +2665,8 @@ export class AdminService {
         pendingRevision.imageKey ? this.storageService.getPresignedDownloadUrl(pendingRevision.imageKey) : undefined,
         pendingRevision.docKey
           ? this.storageService.getPresignedDownloadUrl(pendingRevision.docKey, {
-              downloadFilename: pendingRevision.docName ?? proposal.docName ?? 'proposal-document',
-            })
+            downloadFilename: pendingRevision.docName ?? proposal.docName ?? 'proposal-document',
+          })
           : undefined,
       ]);
       pendingRevision = {
@@ -2382,19 +3323,19 @@ export class AdminService {
       pan: panEncrypted ? this.cryptoService.decrypt(panEncrypted) : null,
       bankDetails: payoutAccount
         ? {
-            id: payoutAccount.id,
-            status: payoutAccount.status,
-            accountHolderName: payoutAccount.accountHolderName,
-            bankName: payoutAccount.bankName,
-            maskedAccountNumber: payoutAccount.maskedAccountNumber,
-            accountNumber: payoutAccount.accountNumberEncrypted
-              ? this.cryptoService.decrypt(payoutAccount.accountNumberEncrypted)
-              : null,
-            ifscCode: payoutAccount.ifscCode,
-            verifiedBy: payoutAccount.verifiedBy,
-            adminReviewedAt: payoutAccount.adminReviewedAt,
-            rejectionReason: payoutAccount.rejectionReason,
-          }
+          id: payoutAccount.id,
+          status: payoutAccount.status,
+          accountHolderName: payoutAccount.accountHolderName,
+          bankName: payoutAccount.bankName,
+          maskedAccountNumber: payoutAccount.maskedAccountNumber,
+          accountNumber: payoutAccount.accountNumberEncrypted
+            ? this.cryptoService.decrypt(payoutAccount.accountNumberEncrypted)
+            : null,
+          ifscCode: payoutAccount.ifscCode,
+          verifiedBy: payoutAccount.verifiedBy,
+          adminReviewedAt: payoutAccount.adminReviewedAt,
+          rejectionReason: payoutAccount.rejectionReason,
+        }
         : null,
     };
   }
@@ -2593,8 +3534,8 @@ export class AdminService {
 
     const filtered = query.profileStatus
       ? withCompleteness.filter((b) =>
-          query.profileStatus === BrandProfileStatus.COMPLETE ? b.isProfileComplete : !b.isProfileComplete,
-        )
+        query.profileStatus === BrandProfileStatus.COMPLETE ? b.isProfileComplete : !b.isProfileComplete,
+      )
       : withCompleteness;
 
     const total = filtered.length;
@@ -2609,15 +3550,15 @@ export class AdminService {
     const [brands, hosts] = await Promise.all([
       dto.allBrands || (dto.brandIds && dto.brandIds.length > 0)
         ? this.prisma.brandProfile.findMany({
-            where: dto.allBrands ? undefined : { id: { in: dto.brandIds } },
-            select: { user: { select: { email: true } } },
-          })
+          where: dto.allBrands ? undefined : { id: { in: dto.brandIds } },
+          select: { user: { select: { email: true } } },
+        })
         : Promise.resolve([]),
       dto.allCommunity || (dto.hostIds && dto.hostIds.length > 0)
         ? this.prisma.hostProfile.findMany({
-            where: dto.allCommunity ? undefined : { id: { in: dto.hostIds } },
-            select: { user: { select: { email: true } } },
-          })
+          where: dto.allCommunity ? undefined : { id: { in: dto.hostIds } },
+          select: { user: { select: { email: true } } },
+        })
         : Promise.resolve([]),
     ]);
 
@@ -3001,11 +3942,11 @@ export class AdminService {
       mediaUrl,
       replyTo: replyToRow
         ? {
-            id: replyToRow.id,
-            senderType: replyToRow.senderType,
-            content: replyToRow.deletedAt ? 'This message was deleted' : replyToRow.content,
-            hasMedia: !replyToRow.deletedAt && !!replyToRow.mediaKey,
-          }
+          id: replyToRow.id,
+          senderType: replyToRow.senderType,
+          content: replyToRow.deletedAt ? 'This message was deleted' : replyToRow.content,
+          hasMedia: !replyToRow.deletedAt && !!replyToRow.mediaKey,
+        }
         : null,
     };
   }
@@ -3028,11 +3969,11 @@ export class AdminService {
       mediaUrl,
       replyTo: replyTo
         ? {
-            id: replyTo.id,
-            senderType: replyTo.senderType,
-            content: replyTo.deletedAt ? 'This message was deleted' : replyTo.content,
-            hasMedia: !replyTo.deletedAt && !!replyTo.mediaKey,
-          }
+          id: replyTo.id,
+          senderType: replyTo.senderType,
+          content: replyTo.deletedAt ? 'This message was deleted' : replyTo.content,
+          hasMedia: !replyTo.deletedAt && !!replyTo.mediaKey,
+        }
         : null,
     };
   }
@@ -3265,11 +4206,11 @@ export class AdminService {
       mediaUrl,
       replyTo: replyToRow
         ? {
-            id: replyToRow.id,
-            senderType: replyToRow.senderType,
-            content: replyToRow.deletedAt ? 'This message was deleted' : replyToRow.content,
-            hasMedia: !replyToRow.deletedAt && !!replyToRow.mediaKey,
-          }
+          id: replyToRow.id,
+          senderType: replyToRow.senderType,
+          content: replyToRow.deletedAt ? 'This message was deleted' : replyToRow.content,
+          hasMedia: !replyToRow.deletedAt && !!replyToRow.mediaKey,
+        }
         : null,
     };
   }
@@ -3514,11 +4455,11 @@ export class AdminService {
       mediaUrl,
       replyTo: replyToRow
         ? {
-            id: replyToRow.id,
-            senderType: replyToRow.senderType,
-            content: replyToRow.deletedAt ? 'This message was deleted' : replyToRow.content,
-            hasMedia: !replyToRow.deletedAt && !!replyToRow.mediaKey,
-          }
+          id: replyToRow.id,
+          senderType: replyToRow.senderType,
+          content: replyToRow.deletedAt ? 'This message was deleted' : replyToRow.content,
+          hasMedia: !replyToRow.deletedAt && !!replyToRow.mediaKey,
+        }
         : null,
     };
   }
@@ -4190,11 +5131,11 @@ export class AdminService {
         mediaUrl: mediaKey ? await this.storageService.getPresignedDownloadUrl(mediaKey) : null,
         replyTo: replyTo
           ? {
-              id: replyTo.id,
-              senderType: replyTo.senderType,
-              content: replyTo.deletedAt ? 'This message was deleted' : replyTo.content,
-              hasMedia: !replyTo.deletedAt && !!replyTo.mediaKey,
-            }
+            id: replyTo.id,
+            senderType: replyTo.senderType,
+            content: replyTo.deletedAt ? 'This message was deleted' : replyTo.content,
+            hasMedia: !replyTo.deletedAt && !!replyTo.mediaKey,
+          }
           : null,
       })),
     );
@@ -4251,11 +5192,11 @@ export class AdminService {
       mediaUrl,
       replyTo: replyToRow
         ? {
-            id: replyToRow.id,
-            senderType: replyToRow.senderType,
-            content: replyToRow.deletedAt ? 'This message was deleted' : replyToRow.content,
-            hasMedia: !replyToRow.deletedAt && !!replyToRow.mediaKey,
-          }
+          id: replyToRow.id,
+          senderType: replyToRow.senderType,
+          content: replyToRow.deletedAt ? 'This message was deleted' : replyToRow.content,
+          hasMedia: !replyToRow.deletedAt && !!replyToRow.mediaKey,
+        }
         : null,
     };
   }
@@ -4278,11 +5219,11 @@ export class AdminService {
       mediaUrl,
       replyTo: replyTo
         ? {
-            id: replyTo.id,
-            senderType: replyTo.senderType,
-            content: replyTo.deletedAt ? 'This message was deleted' : replyTo.content,
-            hasMedia: !replyTo.deletedAt && !!replyTo.mediaKey,
-          }
+          id: replyTo.id,
+          senderType: replyTo.senderType,
+          content: replyTo.deletedAt ? 'This message was deleted' : replyTo.content,
+          hasMedia: !replyTo.deletedAt && !!replyTo.mediaKey,
+        }
         : null,
     };
   }
@@ -4368,11 +5309,11 @@ export class AdminService {
 
     let pendingRevision = profile.pendingRevision as
       | (Record<string, unknown> & {
-          logoKey?: string;
-          secondaryImageKey?: string;
-          pastEvents?: { name?: string; description?: string; imageKeys?: string[] }[];
-          brandsWorkedWith?: { brandName?: string; logoKey?: string; url?: string }[];
-        })
+        logoKey?: string;
+        secondaryImageKey?: string;
+        pastEvents?: { name?: string; description?: string; imageKeys?: string[] }[];
+        brandsWorkedWith?: { brandName?: string; logoKey?: string; url?: string }[];
+      })
       | null;
     if (pendingRevision) {
       const [revisionLogoUrl, revisionSecondaryImageUrl, revisionPastEvents, revisionBrandsWorkedWith] = await Promise.all([
@@ -4791,11 +5732,11 @@ export class AdminService {
       }),
       ...(Array.isArray(categoryIds)
         ? [
-            this.prisma.hostCommunityProfileCategory.deleteMany({ where: { hostCommunityProfileId: id } }),
-            this.prisma.hostCommunityProfileCategory.createMany({
-              data: (categoryIds as string[]).map((categoryId) => ({ hostCommunityProfileId: id, categoryId })),
-            }),
-          ]
+          this.prisma.hostCommunityProfileCategory.deleteMany({ where: { hostCommunityProfileId: id } }),
+          this.prisma.hostCommunityProfileCategory.createMany({
+            data: (categoryIds as string[]).map((categoryId) => ({ hostCommunityProfileId: id, categoryId })),
+          }),
+        ]
         : []),
     ]);
 
@@ -4866,12 +5807,12 @@ export class AdminService {
 
     let pendingRevision = profile.pendingRevision as
       | (Record<string, unknown> & {
-          logoKey?: string;
-          posterKey?: string;
-          proposalPdfKey?: string;
-          pastEvents?: { name?: string; description?: string; imageKeys?: string[] }[];
-          brandsWorkedWith?: { brandName?: string; logoKey?: string; url?: string }[];
-        })
+        logoKey?: string;
+        posterKey?: string;
+        proposalPdfKey?: string;
+        pastEvents?: { name?: string; description?: string; imageKeys?: string[] }[];
+        brandsWorkedWith?: { brandName?: string; logoKey?: string; url?: string }[];
+      })
       | null;
     if (pendingRevision) {
       const [revisionLogoUrl, revisionPosterUrl, revisionProposalPdfUrl, revisionPastEvents, revisionBrandsWorkedWith] = await Promise.all([
@@ -5353,11 +6294,11 @@ export class AdminService {
       }),
       ...(Array.isArray(categoryIds)
         ? [
-            this.prisma.spaceCommunityProfileCategory.deleteMany({ where: { spaceCommunityProfileId: id } }),
-            this.prisma.spaceCommunityProfileCategory.createMany({
-              data: (categoryIds as string[]).map((categoryId) => ({ spaceCommunityProfileId: id, categoryId })),
-            }),
-          ]
+          this.prisma.spaceCommunityProfileCategory.deleteMany({ where: { spaceCommunityProfileId: id } }),
+          this.prisma.spaceCommunityProfileCategory.createMany({
+            data: (categoryIds as string[]).map((categoryId) => ({ spaceCommunityProfileId: id, categoryId })),
+          }),
+        ]
         : []),
     ]);
 

@@ -12,8 +12,10 @@ import {
   Post,
   Put,
   Query,
+  Res,
   UseGuards,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import {
   ApiBadRequestResponse,
   ApiBearerAuth,
@@ -31,6 +33,7 @@ import {
 import { AdminService } from './admin.service';
 import { ReviewsService } from '../reviews/reviews.service';
 import { AuditLogService } from '../audit-log/audit-log.service';
+import { CheckInService } from '../check-in/check-in.service';
 import { QueryAuditLogDto } from '../audit-log/dto/query-audit-log.dto';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -54,6 +57,13 @@ import { CreateInterestDto } from './dto/create-interest.dto';
 import { UpdateInterestDto } from './dto/update-interest.dto';
 import { SetInterestCategoriesDto } from './dto/set-interest-categories.dto';
 import { ListEventsQueryDto } from './dto/list-events-query.dto';
+import { CreateAdminEventDto } from './dto/create-admin-event.dto';
+import {
+  AddEventEligibilityDto,
+  SetCouponCommunitiesDto,
+  UpdateEventEligibilityDto,
+} from './dto/community-eligibility.dto';
+import { ListTicketedEventOrdersQueryDto } from './dto/ticketed-event-reports.dto';
 import { ListSponsorshipsQueryDto } from './dto/list-sponsorships-query.dto';
 import { ListCampaignsQueryDto } from './dto/list-campaigns-query.dto';
 import { UpdateAdminCampaignDto } from './dto/update-admin-campaign.dto';
@@ -102,6 +112,7 @@ export class AdminController {
     private readonly adminService: AdminService,
     private readonly reviewsService: ReviewsService,
     private readonly auditLogService: AuditLogService,
+    private readonly checkInService: CheckInService,
   ) {}
 
   @Get('admins')
@@ -943,6 +954,34 @@ export class AdminController {
     return this.adminService.updateCoupon(id, dto);
   }
 
+  @Get('coupons/:id/communities')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR')
+  @ApiOperation({
+    summary: 'Get linked communities for a ticketed-event coupon',
+    description:
+      'Returns the communities allowed to redeem this coupon. For TICKETED_ONLY events, a coupon ' +
+      'with no linked communities cannot be redeemed by any community.',
+  })
+  getCouponCommunities(@Param('id', ParseUUIDPipe) id: string) {
+    return this.adminService.getCouponCommunities(id);
+  }
+
+  @Put('coupons/:id/communities')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Replace linked communities for a ticketed-event coupon',
+    description:
+      'Replaces the set of eligible communities that can use this coupon. Every hostProfileId ' +
+      'must already be eligible for the coupon’s TICKETED_ONLY event.',
+  })
+  setCouponCommunities(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: SetCouponCommunitiesDto,
+  ) {
+    return this.adminService.setCouponCommunities(id, dto);
+  }
+
   // ─── Category endpoints ──────────────────────────────────────────────────────
 
   @Post('categories')
@@ -1041,6 +1080,21 @@ export class AdminController {
   }
 
   // ─── Event review endpoints ───────────────────────────────────────────────────
+
+  @Post('events')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @ApiOperation({
+    summary: 'Create a ticketed-only event',
+    description:
+      'Creates a MeetDay-owned TICKETED_ONLY event directly in PUBLISHED status with ticket tiers. ' +
+      'Accessible by SUPER_ADMIN and CITY_ADMIN.',
+  })
+  @ApiCreatedResponse({ description: 'Ticketed event created.' })
+  @ApiBadRequestResponse({ description: 'Invalid input, invalid time format, or reserved slug.' })
+  @ApiConflictResponse({ description: 'Slug already in use.' })
+  createTicketedEvent(@GetUser('id') adminId: string, @Body() dto: CreateAdminEventDto) {
+    return this.adminService.createTicketedEvent(adminId, dto);
+  }
 
   @Get('events/pending')
   @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR')
@@ -1184,6 +1238,141 @@ export class AdminController {
   @ApiNotFoundResponse({ description: 'Event not found.' })
   getEventDetail(@Param('id', ParseUUIDPipe) id: string) {
     return this.adminService.getEventDetail(id);
+  }
+
+  @Get('events/:id/eligibility')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR')
+  @ApiOperation({
+    summary: 'List eligible communities and access codes for a Ticketed Event',
+  })
+  listEventEligibility(@Param('id', ParseUUIDPipe) id: string) {
+    return this.adminService.listEventEligibility(id);
+  }
+
+  @Post('events/:id/eligibility')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @ApiOperation({
+    summary: 'Grant communities eligibility for a Ticketed Event',
+    description:
+      'Creates CommunityEventEligibility rows with unique 8-character unambiguous codes for each new community. ' +
+      'Existing eligible communities are skipped. Does not send emails.',
+  })
+  addEventEligibility(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: AddEventEligibilityDto,
+  ) {
+    return this.adminService.addEventEligibility(id, dto);
+  }
+
+  @Patch('events/:id/eligibility/:eligibilityId')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @ApiOperation({
+    summary: 'Update an eligible community row (isActive, maxTickets)',
+  })
+  updateEventEligibility(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('eligibilityId', ParseUUIDPipe) eligibilityId: string,
+    @Body() dto: UpdateEventEligibilityDto,
+  ) {
+    return this.adminService.updateEventEligibility(id, eligibilityId, dto);
+  }
+
+  @Post('events/:id/eligibility/:eligibilityId/regenerate-code')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Regenerate a community access code for a Ticketed Event',
+  })
+  regenerateEligibilityCode(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('eligibilityId', ParseUUIDPipe) eligibilityId: string,
+  ) {
+    return this.adminService.regenerateEligibilityCode(id, eligibilityId);
+  }
+
+  @Get('events/:id/scanner-session')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR')
+  @ApiOperation({
+    summary: 'Get active admin scanner session and live check-in stats for a Ticketed Event',
+  })
+  getAdminScannerStatus(@Param('id', ParseUUIDPipe) id: string) {
+    return this.checkInService.getAdminScannerStatus(id);
+  }
+
+  @Post('events/:id/scanner-session')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @ApiOperation({
+    summary: 'Create or return active scanner session for a Ticketed Event',
+  })
+  createAdminScannerSession(
+    @Param('id', ParseUUIDPipe) id: string,
+    @GetUser('id') adminId: string,
+  ) {
+    return this.checkInService.getOrCreateAdminScannerSession(adminId, id);
+  }
+
+  @Delete('events/:id/scanner-session')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Revoke active scanner session(s) for a Ticketed Event',
+  })
+  revokeAdminScannerSession(
+    @Param('id', ParseUUIDPipe) id: string,
+    @GetUser('id') adminId: string,
+  ) {
+    return this.checkInService.revokeAdminScannerSessions(adminId, id);
+  }
+
+  @Post('events/:id/scanner-session/revoke')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Revoke active scanner session(s) for a Ticketed Event (alias)',
+  })
+  revokeAdminScannerSessionAlias(
+    @Param('id', ParseUUIDPipe) id: string,
+    @GetUser('id') adminId: string,
+  ) {
+    return this.checkInService.revokeAdminScannerSessions(adminId, id);
+  }
+
+  @Get('events/:id/community-reports')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR', 'SUPPORT')
+  @ApiOperation({
+    summary: 'Get community-level ticketing & check-in report for a Ticketed Event',
+    description:
+      'Counts CONFIRMED orders only. Returns every eligible community (including zero-sales), ' +
+      'an Unattributed / direct row for orders without a community, and event totals.',
+  })
+  getTicketedEventCommunityReports(@Param('id', ParseUUIDPipe) id: string) {
+    return this.adminService.getTicketedEventCommunityReports(id);
+  }
+
+  @Get('events/:id/orders')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR', 'SUPPORT')
+  @ApiOperation({
+    summary: 'List or export CSV of orders for a Ticketed Event',
+    description:
+      'Paginated list of orders for a Ticketed Event, filterable by community eligibility or status. ' +
+      'Pass ?format=csv to download a CSV export.',
+  })
+  async getTicketedEventOrders(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: ListTicketedEventOrdersQueryDto,
+    @Res() res: Response,
+  ) {
+    const result = await this.adminService.getTicketedEventOrders(id, query);
+    if ('format' in result && result.format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`);
+      return res.send(result.csv);
+    }
+    return res.json({
+      success: true,
+      timestamp: new Date().toISOString(),
+      data: result,
+    });
   }
 
   @Post('events/:id/approve')
