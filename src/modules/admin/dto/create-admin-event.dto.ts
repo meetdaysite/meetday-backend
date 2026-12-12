@@ -7,10 +7,12 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  IsUUID,
   Matches,
   MaxLength,
   Min,
   MinLength,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -117,4 +119,100 @@ export class CreateAdminEventDto {
   @ValidateNested({ each: true })
   @Type(() => CreateAdminEventTicketDto)
   tickets: CreateAdminEventTicketDto[];
+}
+
+export class UpdateAdminEventTicketDto extends CreateAdminEventTicketDto {
+  @ApiPropertyOptional({ description: 'Existing tier UUID when updating an existing tier' })
+  @IsOptional()
+  @IsUUID()
+  id?: string;
+}
+
+export class UpdateAdminEventDto {
+  @ApiPropertyOptional({ example: 'Indie Music Night', maxLength: 200 })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  title?: string;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsString()
+  description?: string | null;
+
+  @ApiPropertyOptional({ example: '2026-12-20T00:00:00.000Z' })
+  @IsOptional()
+  @IsDateString()
+  eventDate?: string;
+
+  @ApiPropertyOptional({ example: '2026-12-21T00:00:00.000Z', nullable: true })
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== '')
+  @IsDateString()
+  endDate?: string | null;
+
+  @ApiPropertyOptional({ example: '6:00 PM' })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  startTime?: string;
+
+  @ApiPropertyOptional({ example: '10:00 PM' })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  endTime?: string;
+
+  @ApiPropertyOptional({ example: 'AntiSocial Lower Parel', maxLength: 200 })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  venueName?: string;
+
+  @ApiPropertyOptional({ nullable: true, maxLength: 500 })
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsString()
+  @MaxLength(500)
+  fullAddress?: string | null;
+
+  @ApiPropertyOptional({ example: 'Mumbai', maxLength: 100 })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  city?: string;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsNumber()
+  latitude?: number | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsNumber()
+  longitude?: number | null;
+
+  @ApiPropertyOptional({ example: 'indie-music-night' })
+  @IsOptional()
+  @IsString()
+  @MinLength(3)
+  @MaxLength(40)
+  @Matches(/^[a-z0-9-]+$/, {
+    message: 'slug must contain only lowercase letters, digits, and hyphens',
+  })
+  slug?: string;
+
+  @ApiPropertyOptional({ type: [UpdateAdminEventTicketDto] })
+  @IsOptional()
+  @IsArray()
+  @ArrayMinSize(1)
+  @ValidateNested({ each: true })
+  @Type(() => UpdateAdminEventTicketDto)
+  tickets?: UpdateAdminEventTicketDto[];
 }

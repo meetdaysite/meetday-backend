@@ -30,7 +30,7 @@ import { UpdateCategoryDto } from './dto/update-category.dto';
 import { CreateInterestDto } from './dto/create-interest.dto';
 import { UpdateInterestDto } from './dto/update-interest.dto';
 import { ListEventsQueryDto } from './dto/list-events-query.dto';
-import { CreateAdminEventDto } from './dto/create-admin-event.dto';
+import { CreateAdminEventDto, UpdateAdminEventDto } from './dto/create-admin-event.dto';
 import {
   AddEventEligibilityDto,
   SetCouponCommunitiesDto,
@@ -864,6 +864,7 @@ export class AdminService {
     const coupon = await this.prisma.coupon.findUnique({
       where: { id: couponId },
       include: {
+        _count: { select: { redemptions: true, orderUsages: true } },
         event: {
           select: {
             id: true,
@@ -875,8 +876,32 @@ export class AdminService {
     });
     if (!coupon) throw new NotFoundException('Coupon not found');
 
-    const effValidFrom = dto.validFrom ? new Date(dto.validFrom) : coupon.validFrom;
-    const effValidUntil = dto.validUntil ? new Date(dto.validUntil) : coupon.validUntil;
+    let nextCode: string | undefined;
+    if (dto.code !== undefined) {
+      const normalized = dto.code.trim().toUpperCase();
+      if (normalized !== coupon.code) {
+        if (
+          coupon.usageCount > 0 ||
+          (coupon._count?.redemptions ?? 0) > 0 ||
+          (coupon._count?.orderUsages ?? 0) > 0
+        ) {
+          throw new BadRequestException('Cannot rename a coupon code that has already been redeemed');
+        }
+        const conflict = await this.prisma.coupon.findUnique({
+          where: { code: normalized },
+          select: { id: true },
+        });
+        if (conflict) {
+          throw new ConflictException(`Coupon code "${normalized}" already exists`);
+        }
+        nextCode = normalized;
+      }
+    }
+
+    const effValidFrom =
+      dto.validFrom === null ? null : dto.validFrom ? new Date(dto.validFrom) : coupon.validFrom;
+    const effValidUntil =
+      dto.validUntil === null ? null : dto.validUntil ? new Date(dto.validUntil) : coupon.validUntil;
     if (effValidFrom && effValidUntil && effValidFrom >= effValidUntil) {
       throw new BadRequestException('validFrom must be before validUntil');
     }
@@ -889,7 +914,7 @@ export class AdminService {
       throw new BadRequestException('Percentage discount must not exceed 100');
     }
 
-    if (dto.maxUsages !== undefined && dto.maxUsages < coupon.usageCount) {
+    if (dto.maxUsages !== undefined && dto.maxUsages !== null && dto.maxUsages < coupon.usageCount) {
       throw new BadRequestException(
         `maxUsages cannot be set below the current usage count (${coupon.usageCount})`,
       );
@@ -898,20 +923,49 @@ export class AdminService {
     return this.prisma.coupon.update({
       where: { id: couponId },
       data: {
-        description: dto.description,
-        discountType: dto.discountType,
-        discountValue: dto.discountValue,
-        maxUsages: dto.maxUsages,
-        maxUsagesPerUser: dto.maxUsagesPerUser,
-        minOrderValue: dto.minOrderValue,
-        maxDiscountAmount: dto.maxDiscountAmount,
-        validFrom: dto.validFrom ? new Date(dto.validFrom) : undefined,
-        validUntil: dto.validUntil ? new Date(dto.validUntil) : undefined,
+        ...(nextCode ? { code: nextCode } : {}),
+        ...(dto.description !== undefined ? { description: dto.description?.trim() || null } : {}),
+        ...(dto.discountType !== undefined ? { discountType: dto.discountType } : {}),
+        ...(dto.discountValue !== undefined ? { discountValue: dto.discountValue } : {}),
+        ...(dto.maxUsages !== undefined ? { maxUsages: dto.maxUsages } : {}),
+        ...(dto.maxUsagesPerUser !== undefined ? { maxUsagesPerUser: dto.maxUsagesPerUser } : {}),
+        ...(dto.minOrderValue !== undefined ? { minOrderValue: dto.minOrderValue } : {}),
+        ...(dto.maxDiscountAmount !== undefined ? { maxDiscountAmount: dto.maxDiscountAmount } : {}),
+        ...(dto.validFrom !== undefined
+          ? { validFrom: dto.validFrom ? new Date(dto.validFrom) : null }
+          : {}),
+        ...(dto.validUntil !== undefined
+          ? { validUntil: dto.validUntil ? new Date(dto.validUntil) : null }
+          : {}),
       },
       include: {
         event: { select: { id: true, title: true, kind: true } },
+        _count: { select: { redemptions: true, orderUsages: true, communityEligibilities: true } },
       },
     });
+  }
+
+  async deleteCoupon(couponId: string) {
+    const coupon = await this.prisma.coupon.findUnique({
+      where: { id: couponId },
+      include: {
+        _count: { select: { redemptions: true, orderUsages: true } },
+      },
+    });
+    if (!coupon) throw new NotFoundException('Coupon not found');
+
+    if (
+      coupon.usageCount > 0 ||
+      coupon._count.redemptions > 0 ||
+      coupon._count.orderUsages > 0
+    ) {
+      throw new BadRequestException(
+        'Cannot delete a coupon that has already been used in orders or redemptions. Disable it instead.',
+      );
+    }
+
+    await this.prisma.coupon.delete({ where: { id: couponId } });
+    return { message: 'Coupon deleted successfully' };
   }
 
   async rejectHost(hostProfileId: string, _adminId: string, dto: RejectHostDto) {
@@ -1289,6 +1343,213 @@ export class AdminService {
     return created;
   }
 
+  async updateTicketedEvent(eventId: string, adminId: string, dto: UpdateAdminEventDto) {
+    const existing = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      include: {
+        tickets: {
+          include: { _count: { select: { orderItems: true } } },
+        },
+      },
+    });
+    if (!existing) throw new NotFoundException('Event not found');
+    if (existing.kind !== EventKind.TICKETED_ONLY) {
+      throw new BadRequestException('Only Ticketed Events can be edited from this endpoint');
+    }
+
+    let nextSlug: string | undefined;
+    if (dto.slug !== undefined) {
+      const normalizedSlug = dto.slug.trim().toLowerCase();
+      if (!/^[a-z0-9-]{3,40}$/.test(normalizedSlug)) {
+        throw new BadRequestException(
+          'Slug must be 3-40 characters of lowercase letters, digits, or hyphens',
+        );
+      }
+      const extraReserved = this.configService.get<string[]>('reservedEventSlugs') ?? [];
+      if (DEFAULT_RESERVED_EVENT_SLUGS.has(normalizedSlug) || extraReserved.includes(normalizedSlug)) {
+        throw new BadRequestException(`Slug "${normalizedSlug}" is reserved and cannot be used`);
+      }
+      if (normalizedSlug !== existing.slug) {
+        const collision = await this.prisma.event.findUnique({
+          where: { slug: normalizedSlug },
+          select: { id: true },
+        });
+        if (collision && collision.id !== eventId) {
+          throw new ConflictException(`Slug "${normalizedSlug}" is already in use`);
+        }
+      }
+      nextSlug = normalizedSlug;
+    }
+
+    if (dto.startTime !== undefined && !parseTimeOfDay(dto.startTime)) {
+      throw new BadRequestException(`Invalid startTime format: "${dto.startTime}"`);
+    }
+    if (dto.endTime !== undefined && !parseTimeOfDay(dto.endTime)) {
+      throw new BadRequestException(`Invalid endTime format: "${dto.endTime}"`);
+    }
+
+    const effEventDate = dto.eventDate ? new Date(dto.eventDate) : existing.eventDate;
+    const effEndDate =
+      dto.endDate === null
+        ? null
+        : dto.endDate
+          ? new Date(dto.endDate)
+          : existing.endDate;
+    if (effEndDate && effEventDate && effEndDate < effEventDate) {
+      throw new BadRequestException('endDate cannot be before eventDate');
+    }
+
+    const existingById = new Map(existing.tickets.map((t) => [t.id, t]));
+    if (dto.tickets) {
+      const keepIds = new Set(dto.tickets.map((t) => t.id).filter((id): id is string => Boolean(id)));
+      for (const oldTicket of existing.tickets) {
+        if (!keepIds.has(oldTicket.id) && (oldTicket.soldCount > 0 || oldTicket._count.orderItems > 0)) {
+          throw new BadRequestException(
+            `Cannot remove tier "${oldTicket.name}" because it already has sold tickets or orders`,
+          );
+        }
+      }
+      for (const t of dto.tickets) {
+        if (t.id) {
+          const prev = existingById.get(t.id);
+          if (!prev) {
+            throw new BadRequestException(`Ticket tier ${t.id} does not belong to this event`);
+          }
+          if (t.totalCapacity < prev.soldCount) {
+            throw new BadRequestException(
+              `Capacity for "${t.name}" cannot be reduced below sold count (${prev.soldCount})`,
+            );
+          }
+        }
+      }
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      if (dto.tickets) {
+        const keepIds = new Set(dto.tickets.map((t) => t.id).filter((id): id is string => Boolean(id)));
+        const toDeleteIds = existing.tickets.filter((t) => !keepIds.has(t.id)).map((t) => t.id);
+        if (toDeleteIds.length > 0) {
+          await tx.eventTicket.deleteMany({ where: { id: { in: toDeleteIds } } });
+        }
+        for (const t of dto.tickets) {
+          if (t.id) {
+            await tx.eventTicket.update({
+              where: { id: t.id },
+              data: {
+                name: t.name.trim(),
+                price: t.price,
+                isFree: t.price === 0,
+                totalCapacity: t.totalCapacity,
+                description: t.description?.trim() || null,
+              },
+            });
+          } else {
+            await tx.eventTicket.create({
+              data: {
+                eventId,
+                name: t.name.trim(),
+                price: t.price,
+                isFree: t.price === 0,
+                totalCapacity: t.totalCapacity,
+                description: t.description?.trim() || null,
+              },
+            });
+          }
+        }
+      }
+
+      return tx.event.update({
+        where: { id: eventId },
+        data: {
+          ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
+          ...(dto.description !== undefined ? { description: dto.description?.trim() || null } : {}),
+          ...(dto.eventDate !== undefined ? { eventDate: new Date(dto.eventDate) } : {}),
+          ...(dto.endDate !== undefined
+            ? { endDate: dto.endDate ? new Date(dto.endDate) : null }
+            : {}),
+          ...(dto.startTime !== undefined ? { startTime: dto.startTime.trim() } : {}),
+          ...(dto.endTime !== undefined ? { endTime: dto.endTime.trim() } : {}),
+          ...(dto.venueName !== undefined ? { venueName: dto.venueName.trim() } : {}),
+          ...(dto.fullAddress !== undefined ? { fullAddress: dto.fullAddress?.trim() || null } : {}),
+          ...(dto.city !== undefined ? { city: dto.city.trim() } : {}),
+          ...(dto.latitude !== undefined ? { latitude: dto.latitude } : {}),
+          ...(dto.longitude !== undefined ? { longitude: dto.longitude } : {}),
+          ...(nextSlug !== undefined ? { slug: nextSlug } : {}),
+          ...(dto.tickets ? { isFree: dto.tickets.every((t) => t.price === 0) } : {}),
+        },
+        include: { tickets: true },
+      });
+    });
+
+    this.auditLogService.log({
+      actorId: adminId,
+      actorRole: 'ADMIN',
+      action: 'EVENT_PUBLISHED',
+      entityType: 'EVENT',
+      entityId: eventId,
+      metadata: { updatedTicketedEvent: true, title: updated.title, slug: updated.slug },
+    });
+
+    return updated;
+  }
+
+  async deleteTicketedEvent(eventId: string, adminId: string) {
+    const existing = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: {
+        id: true,
+        kind: true,
+        title: true,
+        slug: true,
+        _count: { select: { orders: true } },
+        coupons: {
+          select: {
+            id: true,
+            code: true,
+            usageCount: true,
+            _count: { select: { redemptions: true, orderUsages: true } },
+          },
+        },
+      },
+    });
+    if (!existing) throw new NotFoundException('Event not found');
+    if (existing.kind !== EventKind.TICKETED_ONLY) {
+      throw new BadRequestException('Only Ticketed Events can be deleted from this endpoint');
+    }
+    if (existing._count.orders > 0) {
+      throw new BadRequestException(
+        'Cannot delete a Ticketed Event that has existing orders. Cancel it instead.',
+      );
+    }
+
+    const usedCoupon = existing.coupons.find(
+      (c) => c.usageCount > 0 || c._count.redemptions > 0 || c._count.orderUsages > 0,
+    );
+    if (usedCoupon) {
+      throw new BadRequestException(
+        `Cannot delete event because coupon "${usedCoupon.code}" has already been used.`,
+      );
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      if (existing.coupons.length > 0) {
+        await tx.coupon.deleteMany({ where: { eventId } });
+      }
+      await tx.event.delete({ where: { id: eventId } });
+    });
+
+    this.auditLogService.log({
+      actorId: adminId,
+      actorRole: 'ADMIN',
+      action: 'EVENT_CANCELLED',
+      entityType: 'EVENT',
+      entityId: eventId,
+      metadata: { deletedTicketedEvent: true, title: existing.title, slug: existing.slug },
+    });
+
+    return { message: 'Ticketed event deleted successfully' };
+  }
+
   // ── Community Ticketed Event Eligibility & Coupon Community Linking ───────
 
   private generateCommunityCode(): string {
@@ -1623,7 +1884,7 @@ export class AdminService {
   async getTicketedEventCommunityReports(eventId: string) {
     const event = await this.assertTicketedOnlyEvent(eventId);
 
-    const [eligibilities, orderTotalsByCommunity, couponGroups, tierGroups, attendeeGroups] =
+    const [eligibilities, eventCoupons, orderTotalsByCommunity, couponGroups, tierGroups, attendeeGroups] =
       await Promise.all([
         this.prisma.communityEventEligibility.findMany({
           where: { eventId },
@@ -1633,6 +1894,20 @@ export class AdminService {
             },
           },
           orderBy: [{ createdAt: 'asc' }],
+        }),
+        this.prisma.coupon.findMany({
+          where: { eventId },
+          select: {
+            id: true,
+            code: true,
+            discountType: true,
+            discountValue: true,
+            isActive: true,
+            communityEligibilities: {
+              select: { hostProfileId: true },
+            },
+          },
+          orderBy: { createdAt: 'asc' },
         }),
         this.prisma.order.groupBy({
           by: ['communityEligibilityId'],
@@ -1768,16 +2043,32 @@ export class AdminService {
       };
     };
 
-    const communities = eligibilities.map((el) => ({
-      eligibilityId: el.id,
-      hostProfileId: el.hostProfileId,
-      communityName: el.hostProfile.communityName || el.hostProfile.displayName || 'Unnamed Community',
-      communityCode: el.communityCode,
-      isActive: el.isActive,
-      maxTickets: el.maxTickets,
-      soldCount: el.soldCount,
-      ...buildMetrics(el.id),
-    }));
+    const communities = eligibilities.map((el) => {
+      const metrics = buildMetrics(el.id);
+      const usedCountByCode = new Map(metrics.couponsUsed.map((c) => [c.code, c.count]));
+      const assignedCoupons = eventCoupons
+        .filter((c) => c.communityEligibilities.some((ce) => ce.hostProfileId === el.hostProfileId))
+        .map((c) => ({
+          id: c.id,
+          code: c.code,
+          discountType: c.discountType,
+          discountValue: c.discountValue,
+          isActive: c.isActive,
+          usedCount: usedCountByCode.get(c.code) ?? 0,
+        }));
+
+      return {
+        eligibilityId: el.id,
+        hostProfileId: el.hostProfileId,
+        communityName: el.hostProfile.communityName || el.hostProfile.displayName || 'Unnamed Community',
+        communityCode: el.communityCode,
+        isActive: el.isActive,
+        maxTickets: el.maxTickets,
+        soldCount: el.soldCount,
+        assignedCoupons,
+        ...metrics,
+      };
+    });
 
     const unattributed = {
       eligibilityId: null as string | null,
@@ -1787,6 +2078,14 @@ export class AdminService {
       isActive: true,
       maxTickets: null as number | null,
       soldCount: 0,
+      assignedCoupons: [] as Array<{
+        id: string;
+        code: string;
+        discountType: string;
+        discountValue: number;
+        isActive: boolean;
+        usedCount: number;
+      }>,
       ...buildMetrics(UNATTRIBUTED_KEY),
     };
 

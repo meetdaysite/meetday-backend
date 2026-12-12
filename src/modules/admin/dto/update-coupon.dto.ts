@@ -1,4 +1,19 @@
-import { IsDateString, IsEnum, IsInt, IsNumber, IsOptional, IsString, Min, registerDecorator, ValidationArguments, ValidationOptions } from 'class-validator';
+import {
+  IsDateString,
+  IsEnum,
+  IsInt,
+  IsNumber,
+  IsOptional,
+  IsString,
+  Matches,
+  MaxLength,
+  Min,
+  MinLength,
+  registerDecorator,
+  ValidateIf,
+  ValidationArguments,
+  ValidationOptions,
+} from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { DiscountType } from '@prisma/client';
 
@@ -26,10 +41,19 @@ function MaxIfPercentage(validationOptions?: ValidationOptions) {
 }
 
 export class UpdateCouponDto {
-  @ApiPropertyOptional({ example: 'Updated description' })
+  @ApiPropertyOptional({ example: 'SUMMER20', description: 'Editable only if the coupon has zero redemptions/orders' })
   @IsOptional()
   @IsString()
-  description?: string;
+  @MinLength(3)
+  @MaxLength(30)
+  @Matches(/^[A-Z0-9_-]+$/, { message: 'code must be uppercase alphanumeric (A-Z, 0-9, _ -)' })
+  code?: string;
+
+  @ApiPropertyOptional({ example: 'Updated description', nullable: true })
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsString()
+  description?: string | null;
 
   @ApiPropertyOptional({ enum: DiscountType })
   @IsOptional()
@@ -43,37 +67,43 @@ export class UpdateCouponDto {
   @MaxIfPercentage()
   discountValue?: number;
 
-  @ApiPropertyOptional({ example: 500, description: 'New total redemption cap. Must not be below current usageCount.' })
+  @ApiPropertyOptional({ example: 500, nullable: true, description: 'New total redemption cap. Must not be below current usageCount.' })
   @IsOptional()
+  @ValidateIf((_, v) => v !== null)
   @IsInt()
   @Min(1)
-  maxUsages?: number;
+  maxUsages?: number | null;
 
-  @ApiPropertyOptional({ example: 1 })
+  @ApiPropertyOptional({ example: 1, nullable: true })
   @IsOptional()
+  @ValidateIf((_, v) => v !== null)
   @IsInt()
   @Min(1)
-  maxUsagesPerUser?: number;
+  maxUsagesPerUser?: number | null;
 
-  @ApiPropertyOptional({ example: 500, description: 'Minimum order subtotal (₹) required to apply this coupon.' })
+  @ApiPropertyOptional({ example: 500, nullable: true, description: 'Minimum order subtotal (₹) required to apply this coupon.' })
   @IsOptional()
+  @ValidateIf((_, v) => v !== null)
   @IsNumber()
   @Min(0)
-  minOrderValue?: number;
+  minOrderValue?: number | null;
 
-  @ApiPropertyOptional({ example: 200, description: 'Absolute cap on the discount amount (₹).' })
+  @ApiPropertyOptional({ example: 200, nullable: true, description: 'Absolute cap on the discount amount (₹).' })
   @IsOptional()
+  @ValidateIf((_, v) => v !== null)
   @IsNumber()
   @Min(0.01)
-  maxDiscountAmount?: number;
+  maxDiscountAmount?: number | null;
 
-  @ApiPropertyOptional({ example: '2026-04-14T00:00:00.000Z' })
+  @ApiPropertyOptional({ example: '2026-04-14T00:00:00.000Z', nullable: true })
   @IsOptional()
+  @ValidateIf((_, v) => v !== null)
   @IsDateString()
-  validFrom?: string;
+  validFrom?: string | null;
 
-  @ApiPropertyOptional({ example: '2027-12-31T23:59:59.000Z' })
+  @ApiPropertyOptional({ example: '2027-12-31T23:59:59.000Z', nullable: true })
   @IsOptional()
+  @ValidateIf((_, v) => v !== null)
   @IsDateString()
-  validUntil?: string;
+  validUntil?: string | null;
 }

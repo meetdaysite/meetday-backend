@@ -57,7 +57,7 @@ import { CreateInterestDto } from './dto/create-interest.dto';
 import { UpdateInterestDto } from './dto/update-interest.dto';
 import { SetInterestCategoriesDto } from './dto/set-interest-categories.dto';
 import { ListEventsQueryDto } from './dto/list-events-query.dto';
-import { CreateAdminEventDto } from './dto/create-admin-event.dto';
+import { CreateAdminEventDto, UpdateAdminEventDto } from './dto/create-admin-event.dto';
 import {
   AddEventEligibilityDto,
   SetCouponCommunitiesDto,
@@ -954,6 +954,17 @@ export class AdminController {
     return this.adminService.updateCoupon(id, dto);
   }
 
+  @Delete('coupons/:id')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Delete an unused coupon',
+    description: 'Deletes a coupon only if it has zero redemptions and zero order usages.',
+  })
+  deleteCoupon(@Param('id', ParseUUIDPipe) id: string) {
+    return this.adminService.deleteCoupon(id);
+  }
+
   @Get('coupons/:id/communities')
   @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR')
   @ApiOperation({
@@ -1238,6 +1249,34 @@ export class AdminController {
   @ApiNotFoundResponse({ description: 'Event not found.' })
   getEventDetail(@Param('id', ParseUUIDPipe) id: string) {
     return this.adminService.getEventDetail(id);
+  }
+
+  @Patch('events/:id')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Edit a Ticketed Event and its ticket tiers',
+  })
+  updateTicketedEvent(
+    @Param('id', ParseUUIDPipe) id: string,
+    @GetUser('id') adminId: string,
+    @Body() dto: UpdateAdminEventDto,
+  ) {
+    return this.adminService.updateTicketedEvent(id, adminId, dto);
+  }
+
+  @Delete('events/:id')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Delete an unused Ticketed Event',
+    description: 'Deletes a Ticketed Event only if it has zero orders and zero coupon usages.',
+  })
+  deleteTicketedEvent(
+    @Param('id', ParseUUIDPipe) id: string,
+    @GetUser('id') adminId: string,
+  ) {
+    return this.adminService.deleteTicketedEvent(id, adminId);
   }
 
   @Get('events/:id/eligibility')
