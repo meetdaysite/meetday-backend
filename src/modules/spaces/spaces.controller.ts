@@ -12,6 +12,7 @@ import { SendSpaceChatMessageDto } from './dto/send-space-chat-message.dto';
 import { UpsertSpaceDealDto } from './dto/upsert-space-deal.dto';
 import { RequestSpaceDealChangesDto } from './dto/request-space-deal-changes.dto';
 import { UpsertSpaceDealReportDto } from './dto/upsert-space-deal-report.dto';
+import { VerifySponsorshipDealPaymentDto } from '../sponsorship/dto/verify-sponsorship-deal-payment.dto';
 import { SpaceReportPdfService } from './space-report-pdf.service';
 
 @ApiTags('Spaces')
@@ -257,5 +258,42 @@ export class SpacesController {
     await this.spacesService.getSpaceDeal(userId, interestId);
     const url = await this.spaceReportPdfService.getDownloadUrl(interestId, dealId);
     return { url };
+  }
+
+  @Post('chats/:interestId/deal/payment/initiate')
+  @Roles('BRAND')
+  @ApiOperation({ summary: 'Create a Razorpay order to pay for a locked hub deal — brand only' })
+  @ApiOkResponse({ description: 'Razorpay order details for the checkout widget.' })
+  initiateDealPayment(
+    @GetUser('id') userId: string,
+    @Param('interestId', ParseUUIDPipe) interestId: string,
+    @Query('dealId') dealId?: string,
+  ) {
+    return this.spacesService.initiateSpaceDealPayment(userId, interestId, dealId);
+  }
+
+  @Post('chats/:interestId/deal/payment/verify')
+  @Roles('BRAND')
+  @ApiOperation({ summary: 'Verify a completed Razorpay payment for a locked hub deal — brand only' })
+  @ApiOkResponse({ description: 'Deal marked as paid.' })
+  verifyDealPayment(
+    @GetUser('id') userId: string,
+    @Param('interestId', ParseUUIDPipe) interestId: string,
+    @Body() dto: VerifySponsorshipDealPaymentDto,
+    @Query('dealId') dealId?: string,
+  ) {
+    return this.spacesService.verifySpaceDealPayment(userId, interestId, dto, dealId);
+  }
+
+  @Get('chats/:interestId/deal/invoice')
+  @Roles('BRAND', 'HOST', 'SPACE_PARTNER')
+  @ApiOperation({ summary: 'Get a presigned download URL for the paid hub deal receipt PDF' })
+  @ApiOkResponse({ description: 'Presigned invoice PDF URL.' })
+  getDealInvoiceUrl(
+    @GetUser('id') userId: string,
+    @Param('interestId', ParseUUIDPipe) interestId: string,
+    @Query('dealId') dealId?: string,
+  ) {
+    return this.spacesService.getSpaceDealInvoiceUrl(userId, interestId, dealId);
   }
 }

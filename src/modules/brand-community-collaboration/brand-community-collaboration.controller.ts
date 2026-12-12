@@ -4,6 +4,7 @@ import { FirebaseAuthGuard } from '../../common/guards/firebase-auth.guard'
 import { CreateCollaborationMessageDto } from '../community-collaboration/dto/create-collaboration-message.dto'
 import { MarkBrandCommunityInterestDto } from './dto/mark-brand-community-interest.dto'
 import { BrandCommunityCollaborationService } from './brand-community-collaboration.service'
+import { VerifySponsorshipDealPaymentDto } from '../sponsorship/dto/verify-sponsorship-deal-payment.dto'
 
 @Controller('brand-community-collaboration')
 @UseGuards(FirebaseAuthGuard)
@@ -119,5 +120,37 @@ export class BrandCommunityCollaborationController {
   ) {
     const identity = await this.service.getIdentityByFirebaseUid(req.user.uid)
     return this.service.submitDealReport(interestId, identity.id, dto, asRole)
+  }
+
+  @Post('chats/:interestId/deal/payment/initiate')
+  async initiateDealPayment(
+    @Param('interestId') interestId: string,
+    @Request() req: any,
+    @Query('dealId') dealId?: string,
+  ) {
+    const identity = await this.service.getIdentityByFirebaseUid(req.user.uid)
+    return this.service.initiateDealPayment(interestId, identity.id, dealId)
+  }
+
+  @Post('chats/:interestId/deal/payment/verify')
+  async verifyDealPayment(
+    @Param('interestId') interestId: string,
+    @Body() dto: VerifySponsorshipDealPaymentDto,
+    @Request() req: any,
+    @Query('dealId') dealId?: string,
+  ) {
+    const identity = await this.service.getIdentityByFirebaseUid(req.user.uid)
+    return this.service.verifyDealPayment(interestId, identity.id, dto, dealId)
+  }
+
+  @Get('chats/:interestId/deal/invoice')
+  async getDealInvoiceUrl(
+    @Param('interestId') interestId: string,
+    @Request() req: any,
+    @Query('asRole') asRole?: 'BRAND' | 'COMMUNITY',
+    @Query('dealId') dealId?: string,
+  ) {
+    const identity = await this.service.getIdentityByFirebaseUid(req.user.uid)
+    return this.service.getDealInvoiceUrl(interestId, identity.id, asRole, dealId)
   }
 }

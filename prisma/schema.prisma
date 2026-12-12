@@ -743,6 +743,18 @@ model SpaceDeal {
   changeRequestNote String?         @db.Text
   approvedAt        DateTime?
 
+  paymentStatus        SponsorshipDealPaymentStatus @default(UNPAID)
+  paymentMode          SponsorshipDealPaymentMode?
+  platformFeeAmount    Decimal?
+  transactionFeeAmount Decimal?
+  taxAmount            Decimal?
+  totalAmount          Decimal?
+  paymentExpiresAt     DateTime?
+  razorpayOrderId      String?
+  razorpayPaymentId    String?
+  paidAt               DateTime?
+  invoicePdfKey        String?
+
   report SpaceDealReport?
 
   createdById String
@@ -3668,6 +3680,18 @@ model BrandCommunityCollaborationDeal {
   createdBy             User                @relation("BrandCommunityDealCreatedBy", fields: [createdById], references: [id])
 
   approvedAt            DateTime?
+
+  paymentStatus         SponsorshipDealPaymentStatus @default(UNPAID)
+  paymentMode           SponsorshipDealPaymentMode?
+  platformFeeAmount     Decimal?
+  transactionFeeAmount  Decimal?
+  taxAmount             Decimal?
+  totalAmount           Decimal?
+  paymentExpiresAt      DateTime?
+  razorpayOrderId       String?
+  razorpayPaymentId     String?
+  paidAt                DateTime?
+  invoicePdfKey         String?
 
   createdAt             DateTime            @default(now())
   updatedAt             DateTime            @updatedAt

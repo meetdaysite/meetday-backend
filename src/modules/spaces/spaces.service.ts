@@ -17,6 +17,8 @@ import { SendSpaceChatMessageDto } from './dto/send-space-chat-message.dto';
 import { UpsertSpaceDealDto } from './dto/upsert-space-deal.dto';
 import { RequestSpaceDealChangesDto } from './dto/request-space-deal-changes.dto';
 import { UpsertSpaceDealReportDto } from './dto/upsert-space-deal-report.dto';
+import { DealPaymentService } from '../../common/deal-payment/deal-payment.service';
+import { VerifySponsorshipDealPaymentDto } from '../sponsorship/dto/verify-sponsorship-deal-payment.dto';
 
 type PastEventLike = { name?: string; description?: string; imageKeys?: string[] };
 type BrandWorkedWithLike = { brandName?: string; logoKey?: string; url?: string };
@@ -30,6 +32,7 @@ export class SpacesService {
     private readonly notificationsService: NotificationsService,
     private readonly auditLogService: AuditLogService,
     private readonly teamAccessService: TeamAccessService,
+    private readonly dealPaymentService: DealPaymentService,
   ) {}
 
   async getMe(userId: string) {
@@ -754,7 +757,7 @@ export class SpacesService {
       orderBy: { createdAt: 'desc' },
     });
     const activeDeal = deals.find((d) => d.report?.status !== 'APPROVED') || null;
-    return activeDeal;
+    return activeDeal ? { ...activeDeal, isBrandDeal: interest.requesterType === 'BRAND' } : null;
   }
 
   async getPastSpaceDeals(userId: string, interestId: string, preferredRole?: 'BRAND' | 'COMMUNITY' | 'SPACE') {
@@ -767,9 +770,10 @@ export class SpacesService {
       include: { report: true },
       orderBy: { createdAt: 'desc' },
     });
+    const isBrandDeal = interest.requesterType === 'BRAND';
     return Promise.all(
       deals.map(async (d) => {
-        if (!d.report) return d;
+        if (!d.report) return { ...d, isBrandDeal };
         const proofUrls = await Promise.all(
           (d.report.proofKeys ?? []).filter(Boolean).map(async (key) => {
             try {
@@ -779,7 +783,7 @@ export class SpacesService {
             }
           }),
         );
-        return { ...d, report: { ...d.report, proofUrls } };
+        return { ...d, isBrandDeal, report: { ...d.report, proofUrls } };
       }),
     );
   }
@@ -897,9 +901,18 @@ export class SpacesService {
     const existing = deals.find((d) => d.report?.status !== 'APPROVED');
     if (!existing) throw new NotFoundException('No active deal exists for this chat yet');
 
+    const isBrandDeal = interest.requesterType === 'BRAND';
+    const paymentExpiresAt =
+      isBrandDeal && existing.status !== 'APPROVED' ? this.dealPaymentService.computePaymentExpiresAt() : existing.paymentExpiresAt;
+
     const updated = await this.prisma.spaceDeal.update({
       where: { id: existing.id },
-      data: { status: 'APPROVED', approvedAt: new Date(), changeRequestNote: null },
+      data: {
+        status: 'APPROVED',
+        approvedAt: existing.approvedAt ?? new Date(),
+        changeRequestNote: null,
+        ...(isBrandDeal ? { paymentExpiresAt } : {}),
+      },
     });
 
     if (interest.spaceCommunityProfile.spaceProfile.userId !== userId) {
@@ -921,7 +934,7 @@ export class SpacesService {
       '🔒 The deal is officially locked and confirmed!',
     );
 
-    return updated;
+    return { ...updated, isBrandDeal };
   }
 
   async requestSpaceDealChanges(userId: string, interestId: string, dto: RequestSpaceDealChangesDto) {
@@ -1159,5 +1172,113 @@ export class SpacesService {
       }),
     );
     return { ...report, proofUrls };
+  }
+
+  private async resolveSpaceDealForPayment(interestId: string, dealId?: string) {
+    if (dealId) {
+      const deal = await this.prisma.spaceDeal.findFirst({ where: { id: dealId, spaceInterestId: interestId } });
+      if (!deal) throw new NotFoundException('Deal not found for this chat');
+      return deal;
+    }
+    const deals = await this.prisma.spaceDeal.findMany({
+      where: { spaceInterestId: interestId },
+      include: { report: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    const active = deals.find((d) => d.report?.status !== 'APPROVED') || deals[0];
+    if (!active) throw new NotFoundException('No deal exists yet for this chat');
+    return active;
+  }
+
+  async initiateSpaceDealPayment(userId: string, interestId: string, dealId?: string) {
+    const { interest, effectiveRole } = await this.getSpaceInterestForParticipant(userId, interestId, 'BRAND');
+    if (effectiveRole !== SpaceChatSenderType.BRAND || interest.requesterType !== 'BRAND') {
+      throw new ForbiddenException('Only the brand can pay for this deal');
+    }
+
+    const deal = await this.resolveSpaceDealForPayment(interest.id, dealId);
+    const { orderResponse, breakdownToPersist } = await this.dealPaymentService.prepareRazorpayOrder(deal);
+    if (breakdownToPersist) {
+      await this.prisma.spaceDeal.update({
+        where: { id: deal.id },
+        data: breakdownToPersist,
+      });
+    }
+    return orderResponse;
+  }
+
+  async verifySpaceDealPayment(userId: string, interestId: string, dto: VerifySponsorshipDealPaymentDto, dealId?: string) {
+    const { interest, effectiveRole } = await this.getSpaceInterestForParticipant(userId, interestId, 'BRAND');
+    if (effectiveRole !== SpaceChatSenderType.BRAND || interest.requesterType !== 'BRAND') {
+      throw new ForbiddenException('Only the brand can pay for this deal');
+    }
+
+    const deal = await this.resolveSpaceDealForPayment(interest.id, dealId);
+    if (deal.paymentStatus === 'PAID') return { ...deal, isBrandDeal: true };
+
+    this.dealPaymentService.verifySignatureOrThrow(deal, dto);
+
+    const updated = await this.prisma.spaceDeal.update({
+      where: { id: deal.id },
+      data: {
+        paymentStatus: 'PAID',
+        paymentMode: 'ONLINE',
+        razorpayPaymentId: dto.razorpayPaymentId,
+        paidAt: new Date(),
+      },
+    });
+
+    const paidAmount = Number(deal.totalAmount ?? deal.sponsorshipAmount);
+    const brandName = interest.brandProfile?.brandName ?? 'The brand';
+    await this.postSpaceDealSystemMessage(
+      interest.id,
+      SpaceChatSenderType.BRAND,
+      userId,
+      `${brandName} paid ₹${paidAmount.toLocaleString('en-IN')} for the deal.`,
+    );
+
+    const spaceUserId = interest.spaceCommunityProfile?.spaceProfile?.userId;
+    if (spaceUserId && spaceUserId !== userId) {
+      void this.notificationsService
+        .create(
+          spaceUserId,
+          'space_deal_paid',
+          brandName,
+          `💳 Paid ₹${paidAmount.toLocaleString('en-IN')} for the deal: ${deal.projectName}`,
+          { spaceInterestId: interest.id },
+        )
+        .catch(() => undefined);
+    }
+
+    return { ...updated, isBrandDeal: true };
+  }
+
+  async getSpaceDealInvoiceUrl(userId: string, interestId: string, dealId?: string) {
+    const { interest } = await this.getSpaceInterestForParticipant(userId, interestId);
+    const deal = await this.resolveSpaceDealForPayment(interest.id, dealId);
+    if (deal.paymentStatus !== 'PAID') {
+      throw new NotFoundException('No paid deal found for this chat');
+    }
+    let key = deal.invoicePdfKey;
+    if (!key) {
+      key = await this.dealPaymentService.renderAndUploadInvoicePdf({
+        storageKeyPrefix: 'space-deals',
+        dealId: deal.id,
+        brandName: interest.brandProfile?.brandName ?? 'Brand',
+        partnerLabel: 'Community Hub',
+        partnerName: interest.spaceCommunityProfile.name ?? 'Community Hub',
+        projectName: deal.projectName,
+        sponsorshipAmount: deal.sponsorshipAmount,
+        transactionFeeAmount: deal.transactionFeeAmount,
+        taxAmount: deal.taxAmount,
+        totalAmount: deal.totalAmount,
+        paidAt: deal.paidAt ?? deal.updatedAt,
+        paymentMode: deal.paymentMode,
+        razorpayPaymentId: deal.razorpayPaymentId,
+      });
+      await this.prisma.spaceDeal.update({ where: { id: deal.id }, data: { invoicePdfKey: key } });
+    }
+    const url = await this.dealPaymentService.getPresignedInvoiceUrl(key);
+    return { url };
   }
 }

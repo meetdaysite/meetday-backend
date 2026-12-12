@@ -2154,11 +2154,12 @@ export class SponsorshipService {
     });
 
     const paidAmount = Number(deal.totalAmount ?? deal.sponsorshipAmount);
+    const brandName = this.brandNameOf(interest);
     await this.postDealSystemMessage(
       interest.id,
       ChatSenderType.BRAND,
       userId,
-      `${interest.brandProfile.brandName} paid ₹${paidAmount.toLocaleString('en-IN')} for the deal.`,
+      `${brandName} paid ₹${paidAmount.toLocaleString('en-IN')} for the deal.`,
     );
 
     void this.notificationsService
@@ -2167,7 +2168,7 @@ export class SponsorshipService {
           ? interest.spaceProfile?.userId ?? interest.hostProfile?.userId
           : SponsorshipService.ownerUserId(interest.sponsorshipProposal ?? {}),
         'sponsorship_deal_paid',
-        interest.brandProfile.brandName,
+        brandName,
         `💳 Paid ₹${paidAmount.toLocaleString('en-IN')} for the deal: ${deal.projectName}`,
         { sponsorshipInterestId: interest.id },
       )
@@ -2193,51 +2194,86 @@ export class SponsorshipService {
     const brandProfile = await this.prisma.brandProfile.findUnique({ where: { id }, select: { id: true } });
     if (!brandProfile) throw new NotFoundException('Brand profile not found');
 
-    const deals = await this.prisma.sponsorshipDeal.findMany({
-      where: {
-        status: 'APPROVED',
-        sponsorshipInterest: {
-          OR: [
-            { brandProfileId: brandProfile.id },
-            { campaign: { brandProfileId: brandProfile.id } },
-          ],
+    const [deals, spaceDeals, brandCommunityDeals] = await Promise.all([
+      this.prisma.sponsorshipDeal.findMany({
+        where: {
+          status: 'APPROVED',
+          sponsorshipInterest: {
+            OR: [
+              { brandProfileId: brandProfile.id },
+              { campaign: { brandProfileId: brandProfile.id } },
+            ],
+          },
         },
-      },
-      include: {
-        sponsorshipInterest: {
-          select: {
-            id: true,
-            campaignId: true,
-            sponsorshipProposalId: true,
-            sponsorshipProposal: {
-              select: {
-                id: true,
-                name: true,
-                hostProfile: { select: { displayName: true, communityProfile: { select: { name: true } } } },
-                spaceProfile: { select: { businessName: true, communityProfile: { select: { name: true } } } },
+        include: {
+          sponsorshipInterest: {
+            select: {
+              id: true,
+              campaignId: true,
+              sponsorshipProposalId: true,
+              sponsorshipProposal: {
+                select: {
+                  id: true,
+                  name: true,
+                  hostProfile: { select: { displayName: true, communityProfile: { select: { name: true } } } },
+                  spaceProfile: { select: { businessName: true, communityProfile: { select: { name: true } } } },
+                },
               },
-            },
-            campaign: {
-              select: { id: true, name: true },
-            },
-            hostProfile: {
-              select: { id: true, displayName: true, communityProfile: { select: { name: true } } },
-            },
-            spaceProfile: {
-              select: { businessName: true, communityProfile: { select: { name: true } } },
+              campaign: {
+                select: { id: true, name: true },
+              },
+              hostProfile: {
+                select: { id: true, displayName: true, communityProfile: { select: { name: true } } },
+              },
+              spaceProfile: {
+                select: { businessName: true, communityProfile: { select: { name: true } } },
+              },
             },
           },
         },
-      },
-      orderBy: [{ approvedAt: 'desc' }],
-    });
+        orderBy: [{ approvedAt: 'desc' }],
+      }),
+      this.prisma.spaceDeal.findMany({
+        where: {
+          status: 'APPROVED',
+          spaceInterest: {
+            requesterType: 'BRAND',
+            brandProfileId: brandProfile.id,
+          },
+        },
+        include: {
+          spaceInterest: {
+            select: {
+              id: true,
+              interestType: true,
+              spaceCommunityProfile: { select: { id: true, name: true, logoKey: true } },
+            },
+          },
+        },
+        orderBy: [{ approvedAt: 'desc' }],
+      }),
+      this.prisma.brandCommunityCollaborationDeal.findMany({
+        where: {
+          status: 'APPROVED',
+          collaborationInterest: {
+            requesterBrandId: brandProfile.id,
+          },
+        },
+        include: {
+          collaborationInterest: {
+            select: {
+              id: true,
+              interestDomain: true,
+              targetCommunity: { select: { id: true, name: true, logoKey: true } },
+            },
+          },
+        },
+        orderBy: [{ approvedAt: 'desc' }],
+      }),
+    ]);
 
-    return Promise.all(
+    const sponsorshipRows = await Promise.all(
       deals.map(async (d) => {
-        // Breakdown is only persisted once a Razorpay order is created (payment initiated) or an
-        // admin marks it paid offline. Before that, compute it live so the brand can see it before
-        // ever clicking "Pay". platformFeeAmount is intentionally always null so it can't be used
-        // as the "is it persisted" signal.
         const breakdown =
           d.transactionFeeAmount != null
             ? { platformFeeAmount: d.platformFeeAmount, transactionFeeAmount: d.transactionFeeAmount, taxAmount: d.taxAmount, totalAmount: d.totalAmount }
@@ -2262,9 +2298,13 @@ export class SponsorshipService {
 
         return {
           id: d.id,
+          dealId: d.id,
+          dealType: isCampaign ? ('CAMPAIGN' as const) : ('SPONSORSHIP' as const),
+          interestId: d.sponsorshipInterest.id,
           sponsorshipInterestId: d.sponsorshipInterest.id,
           proposalName,
           communityName,
+          communityLogo: null as string | null,
           projectName: d.projectName,
           sponsorshipAmount: d.sponsorshipAmount,
           ...breakdown,
@@ -2281,5 +2321,79 @@ export class SponsorshipService {
         };
       }),
     );
+
+    const spaceRows = await Promise.all(
+      spaceDeals.map(async (d) => {
+        const breakdown =
+          d.transactionFeeAmount != null
+            ? { platformFeeAmount: d.platformFeeAmount, transactionFeeAmount: d.transactionFeeAmount, taxAmount: d.taxAmount, totalAmount: d.totalAmount }
+            : await this.computeDealPaymentBreakdown(Number(d.sponsorshipAmount));
+        const logoKey = d.spaceInterest.spaceCommunityProfile?.logoKey;
+        const communityLogo = logoKey ? await this.storageService.getPresignedDownloadUrl(logoKey).catch(() => null) : null;
+        return {
+          id: d.id,
+          dealId: d.id,
+          dealType: 'SPACE' as const,
+          interestId: d.spaceInterest.id,
+          sponsorshipInterestId: d.spaceInterest.id,
+          proposalName: d.collaborationType || d.spaceInterest.interestType || 'Hub Partnership',
+          communityName: d.spaceInterest.spaceCommunityProfile?.name ?? 'Community Hub',
+          communityLogo,
+          projectName: d.projectName,
+          sponsorshipAmount: d.sponsorshipAmount,
+          ...breakdown,
+          paymentStatus: d.paymentStatus,
+          paymentMode: d.paymentMode,
+          paymentExpiresAt: d.paymentExpiresAt,
+          paidAt: d.paidAt,
+          approvedAt: d.approvedAt,
+          razorpayPaymentId: d.razorpayPaymentId,
+          invoicePdfKey: d.invoicePdfKey,
+          isCampaign: false,
+          campaignId: null,
+          sponsorshipProposalId: null,
+        };
+      }),
+    );
+
+    const brandCommunityRows = await Promise.all(
+      brandCommunityDeals.map(async (d) => {
+        const breakdown =
+          d.transactionFeeAmount != null
+            ? { platformFeeAmount: d.platformFeeAmount, transactionFeeAmount: d.transactionFeeAmount, taxAmount: d.taxAmount, totalAmount: d.totalAmount }
+            : await this.computeDealPaymentBreakdown(Number(d.sponsorshipAmount));
+        const logoKey = d.collaborationInterest.targetCommunity?.logoKey;
+        const communityLogo = logoKey ? await this.storageService.getPresignedDownloadUrl(logoKey).catch(() => null) : null;
+        return {
+          id: d.id,
+          dealId: d.id,
+          dealType: 'BRAND_COMMUNITY' as const,
+          interestId: d.collaborationInterest.id,
+          sponsorshipInterestId: d.collaborationInterest.id,
+          proposalName: d.collaborationType || d.collaborationInterest.interestDomain || 'Community Collaboration',
+          communityName: d.collaborationInterest.targetCommunity?.name ?? 'Community',
+          communityLogo,
+          projectName: d.projectName,
+          sponsorshipAmount: d.sponsorshipAmount,
+          ...breakdown,
+          paymentStatus: d.paymentStatus,
+          paymentMode: d.paymentMode,
+          paymentExpiresAt: d.paymentExpiresAt,
+          paidAt: d.paidAt,
+          approvedAt: d.approvedAt,
+          razorpayPaymentId: d.razorpayPaymentId,
+          invoicePdfKey: d.invoicePdfKey,
+          isCampaign: false,
+          campaignId: null,
+          sponsorshipProposalId: null,
+        };
+      }),
+    );
+
+    return [...sponsorshipRows, ...spaceRows, ...brandCommunityRows].sort((a, b) => {
+      const aTime = a.approvedAt ? new Date(a.approvedAt).getTime() : 0;
+      const bTime = b.approvedAt ? new Date(b.approvedAt).getTime() : 0;
+      return bTime - aTime;
+    });
   }
 }

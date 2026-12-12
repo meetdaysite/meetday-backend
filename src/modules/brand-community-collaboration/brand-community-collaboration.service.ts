@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException, UnauthorizedException, ForbiddenException } from '@nestjs/common'
+import { BadRequestException, Injectable, NotFoundException, Optional, UnauthorizedException, ForbiddenException } from '@nestjs/common'
 import { CommunityCollaborationStatus } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
 import { StorageService } from '../../common/storage/storage.service'
@@ -6,6 +6,8 @@ import { CreateCollaborationMessageDto } from '../community-collaboration/dto/cr
 import { MarkBrandCommunityInterestDto } from './dto/mark-brand-community-interest.dto'
 import { NotificationsService } from '../notifications/notifications.service'
 import { redactPersonalInfo } from '../../common/utils/redact-personal-info.util'
+import { DealPaymentService } from '../../common/deal-payment/deal-payment.service'
+import { VerifySponsorshipDealPaymentDto } from '../sponsorship/dto/verify-sponsorship-deal-payment.dto'
 
 @Injectable()
 export class BrandCommunityCollaborationService {
@@ -13,6 +15,7 @@ export class BrandCommunityCollaborationService {
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly dealPaymentService?: DealPaymentService,
   ) {}
 
   async getIdentityByFirebaseUid(firebaseUid: string) {
@@ -552,11 +555,16 @@ export class BrandCommunityCollaborationService {
     if (!deal) throw new NotFoundException('No active deal found for this chat')
     if (deal.status === 'APPROVED') return this.attachProofUrls(deal)
 
+    const paymentExpiresAt = this.dealPaymentService
+      ? this.dealPaymentService.computePaymentExpiresAt()
+      : new Date(Date.now() + 3 * 24 * 60 * 60 * 1000)
+
     const updated = await this.prisma.brandCommunityCollaborationDeal.update({
       where: { id: deal.id },
       data: {
         status: 'APPROVED',
         approvedAt: new Date(),
+        paymentExpiresAt,
         changeRequestNote: null,
       },
       include: { report: true },
@@ -770,5 +778,132 @@ export class BrandCommunityCollaborationService {
     }
 
     return this.attachProofUrls(report)
+  }
+
+  private async resolveDealForPayment(interestId: string, dealId?: string) {
+    if (dealId) {
+      const deal = await this.prisma.brandCommunityCollaborationDeal.findFirst({
+        where: { id: dealId, collaborationInterestId: interestId },
+        include: { report: true },
+      })
+      if (!deal) throw new NotFoundException('Deal not found for this chat')
+      return deal
+    }
+    const deals = await this.prisma.brandCommunityCollaborationDeal.findMany({
+      where: { collaborationInterestId: interestId },
+      include: { report: true },
+      orderBy: { createdAt: 'desc' },
+    })
+    const active = deals.find((d) => d.report?.status !== 'APPROVED') || deals[0]
+    if (!active) throw new NotFoundException('No active deal found for this chat')
+    return active
+  }
+
+  async initiateDealPayment(interestId: string, userId: string, dealId?: string) {
+    if (!this.dealPaymentService) throw new BadRequestException('Payment service is not configured')
+    const { interest, isBrand } = await this.findForUser(interestId, userId, 'BRAND')
+    if (!isBrand) throw new ForbiddenException('Only the brand can pay for this deal')
+
+    const deal = await this.resolveDealForPayment(interest.id, dealId)
+    const { orderResponse, breakdownToPersist } = await this.dealPaymentService.prepareRazorpayOrder(deal)
+    if (breakdownToPersist) {
+      await this.prisma.brandCommunityCollaborationDeal.update({
+        where: { id: deal.id },
+        data: breakdownToPersist,
+      })
+    }
+    return orderResponse
+  }
+
+  async verifyDealPayment(
+    interestId: string,
+    userId: string,
+    dto: VerifySponsorshipDealPaymentDto,
+    dealId?: string,
+  ) {
+    if (!this.dealPaymentService) throw new BadRequestException('Payment service is not configured')
+    const { interest, isBrand } = await this.findForUser(interestId, userId, 'BRAND')
+    if (!isBrand) throw new ForbiddenException('Only the brand can pay for this deal')
+
+    const deal = await this.resolveDealForPayment(interest.id, dealId)
+    if (deal.paymentStatus === 'PAID') return this.attachProofUrls(deal)
+
+    this.dealPaymentService.verifySignatureOrThrow(deal, dto)
+
+    const updated = await this.prisma.brandCommunityCollaborationDeal.update({
+      where: { id: deal.id },
+      data: {
+        paymentStatus: 'PAID',
+        paymentMode: 'ONLINE',
+        razorpayPaymentId: dto.razorpayPaymentId,
+        paidAt: new Date(),
+      },
+      include: { report: true },
+    })
+
+    const paidAmount = Number(deal.totalAmount ?? deal.sponsorshipAmount)
+    const brandName = interest.requesterBrand?.brandName ?? 'The brand'
+    await this.prisma.brandCommunityCollaborationMessage.create({
+      data: {
+        collaborationId: interest.id,
+        senderType: 'REQUESTER',
+        senderId: userId,
+        messageType: 'SYSTEM' as any,
+        content: `💳 ${brandName} paid ₹${paidAmount.toLocaleString('en-IN')} for the deal.`,
+      },
+    })
+
+    const hostUserIds = await this.getCommunityMemberUserIds(interest.targetCommunityId)
+    await Promise.all(
+      hostUserIds.map((uid) =>
+        this.notifications.create(
+          uid,
+          'brand_community_chat_message',
+          `${brandName} paid ₹${paidAmount.toLocaleString('en-IN')}`,
+          `Payment completed for deal: ${deal.projectName}`,
+          { brandCommunityInterestId: interest.id, interestId: interest.id, collaborationType: 'BRAND_COMMUNITY' },
+        ),
+      ),
+    )
+
+    return this.attachProofUrls(updated)
+  }
+
+  async getDealInvoiceUrl(
+    interestId: string,
+    userId: string,
+    preferredRole?: 'BRAND' | 'COMMUNITY',
+    dealId?: string,
+  ) {
+    if (!this.dealPaymentService) throw new BadRequestException('Payment service is not configured')
+    const { interest } = await this.findForUser(interestId, userId, preferredRole)
+    const deal = await this.resolveDealForPayment(interest.id, dealId)
+    if (deal.paymentStatus !== 'PAID') {
+      throw new NotFoundException('No paid deal found for this chat')
+    }
+    let key = deal.invoicePdfKey
+    if (!key) {
+      key = await this.dealPaymentService.renderAndUploadInvoicePdf({
+        storageKeyPrefix: 'brand-community-deals',
+        dealId: deal.id,
+        brandName: interest.requesterBrand?.brandName ?? 'Brand',
+        partnerLabel: 'Community',
+        partnerName: interest.targetCommunity?.name ?? 'Community',
+        projectName: deal.projectName,
+        sponsorshipAmount: deal.sponsorshipAmount,
+        transactionFeeAmount: deal.transactionFeeAmount,
+        taxAmount: deal.taxAmount,
+        totalAmount: deal.totalAmount,
+        paidAt: deal.paidAt ?? deal.updatedAt,
+        paymentMode: deal.paymentMode,
+        razorpayPaymentId: deal.razorpayPaymentId,
+      })
+      await this.prisma.brandCommunityCollaborationDeal.update({
+        where: { id: deal.id },
+        data: { invoicePdfKey: key },
+      })
+    }
+    const url = await this.dealPaymentService.getPresignedInvoiceUrl(key)
+    return { url }
   }
 }
