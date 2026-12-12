@@ -730,10 +730,16 @@ export class AdminService {
     }
 
     if (event.tickets.length > 0) {
-      const minTierPrice = Math.min(...event.tickets.map((t) => Number(t.price)));
+      const paidPrices = event.tickets.map((t) => Number(t.price)).filter((p) => p > 0);
+      if (paidPrices.length === 0) {
+        throw new BadRequestException(
+          'Flat discount cannot be applied when all ticket tiers on this event are free (₹0)',
+        );
+      }
+      const minTierPrice = Math.min(...paidPrices);
       if (discountValue > minTierPrice) {
         throw new BadRequestException(
-          `Flat discount (₹${discountValue}) cannot exceed the cheapest ticket tier price (₹${minTierPrice})`,
+          `Flat discount (₹${discountValue}) cannot exceed the cheapest paid ticket tier price (₹${minTierPrice})`,
         );
       }
     }
