@@ -1,9 +1,19 @@
-import { Body, Controller, HttpCode, HttpStatus, Post, UseGuards } from '@nestjs/common';
-import { Throttle } from '@nestjs/throttler';
+import {
+  Body,
+  Controller,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  Post,
+  RawBody,
+  UseGuards,
+} from '@nestjs/common';
+import { SkipThrottle, Throttle } from '@nestjs/throttler';
 import {
   ApiBadRequestResponse,
   ApiBearerAuth,
   ApiCreatedResponse,
+  ApiExcludeEndpoint,
   ApiForbiddenResponse,
   ApiNotFoundResponse,
   ApiOkResponse,
@@ -13,20 +23,21 @@ import {
 } from '@nestjs/swagger';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { Public } from '../../common/decorators/public.decorator';
 import { GetUser } from '../../common/decorators/get-user.decorator';
 import { PaymentsService } from './payments.service';
 import { InitiatePaymentDto } from './dto/initiate-payment.dto';
 import { VerifyPaymentDto } from './dto/verify-payment.dto';
 
 @ApiTags('Payments')
-@ApiBearerAuth('firebase-token')
-@UseGuards(RolesGuard)
-@Roles('USER')
 @Controller('payments')
 export class PaymentsController {
   constructor(private readonly paymentsService: PaymentsService) {}
 
   @Post('initiate')
+  @ApiBearerAuth('firebase-token')
+  @UseGuards(RolesGuard)
+  @Roles('USER')
   @Throttle({ default: { ttl: 60_000, limit: 10 } })
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({
@@ -43,6 +54,9 @@ export class PaymentsController {
   }
 
   @Post('verify')
+  @ApiBearerAuth('firebase-token')
+  @UseGuards(RolesGuard)
+  @Roles('USER')
   @Throttle({ default: { ttl: 60_000, limit: 10 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -57,5 +71,19 @@ export class PaymentsController {
   @ApiNotFoundResponse({ description: 'Order not found.' })
   verifyPayment(@GetUser('id') userId: string, @Body() dto: VerifyPaymentDto) {
     return this.paymentsService.verifyPayment(userId, dto);
+  }
+
+  @Post('webhook')
+  @Public()
+  @SkipThrottle()
+  @HttpCode(HttpStatus.OK)
+  @ApiExcludeEndpoint()
+  @ApiOkResponse({ description: 'Webhook processed.' })
+  @ApiUnauthorizedResponse({ description: 'Invalid Razorpay webhook signature.' })
+  handleWebhook(
+    @RawBody() rawBody: Buffer | undefined,
+    @Headers('x-razorpay-signature') signature: string | undefined,
+  ) {
+    return this.paymentsService.handleRazorpayWebhook(rawBody, signature);
   }
 }

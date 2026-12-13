@@ -26,6 +26,7 @@ async function bootstrap() {
   app.enableCors({
     origin: getCorsOrigin(),
     methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+    exposedHeaders: ['Retry-After'],
     credentials: true,
   });
 

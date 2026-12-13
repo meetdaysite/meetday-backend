@@ -28,6 +28,47 @@ interface TicketRenderData {
   attendees: RenderAttendee[];
 }
 
+export interface TicketedEmailAttendee {
+  id: string;
+  fullName: string;
+  ticketName: string;
+  ticketCode: string;
+  cid: string;
+  qrPngBuffer: Buffer;
+}
+
+export interface TicketedEmailData {
+  orderId: string;
+  bookingId: string;
+  buyerEmail: string | null;
+  eventTitle: string;
+  eventDate: string;
+  startTime: string;
+  endTime: string;
+  venueName: string;
+  city: string;
+  totalAmount: number;
+  tierSummary: Array<{ name: string; quantity: number; unitPrice: number }>;
+  attendees: TicketedEmailAttendee[];
+}
+
+export async function generateTicketQrDataUrl(ticketCode: string): Promise<string> {
+  return QRCode.toDataURL(ticketCode, {
+    width: 200,
+    margin: 1,
+    color: { dark: '#c0392b', light: '#ffffff' },
+  });
+}
+
+export async function generateTicketQrPngBuffer(ticketCode: string): Promise<Buffer> {
+  return QRCode.toBuffer(ticketCode, {
+    type: 'png',
+    width: 240,
+    margin: 2,
+    color: { dark: '#111111', light: '#ffffff' },
+  });
+}
+
 function isEmail(value: string | null | undefined): value is string {
   return !!value && value.includes('@');
 }
@@ -174,7 +215,10 @@ export class TicketPdfService {
         items: {
           include: {
             ticket: { select: { name: true } },
-            attendees: { orderBy: { isLead: 'desc' } },
+            attendees: {
+              where: { cancelledAt: null },
+              orderBy: { isLead: 'desc' },
+            },
           },
         },
       },
@@ -204,11 +248,7 @@ export class TicketPdfService {
           ticketCode: attendee.ticketCode,
           email: attendee.email,
           isLead: attendee.isLead,
-          qrDataUrl: await QRCode.toDataURL(attendee.ticketCode, {
-            width: 200,
-            margin: 1,
-            color: { dark: '#c0392b', light: '#ffffff' },
-          }),
+          qrDataUrl: await generateTicketQrDataUrl(attendee.ticketCode),
         })),
       ),
     );
@@ -230,6 +270,79 @@ export class TicketPdfService {
       categoryTag: order.event.category?.name?.toUpperCase() ?? '',
       coverBase64,
       bookerEmail: order.user.email ?? null,
+      attendees,
+    };
+  }
+
+  async loadTicketedEmailData(orderId: string): Promise<TicketedEmailData> {
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      select: {
+        id: true,
+        bookingId: true,
+        totalAmount: true,
+        user: { select: { email: true } },
+        event: {
+          select: {
+            title: true,
+            eventDate: true,
+            startTime: true,
+            endTime: true,
+            venueName: true,
+            city: true,
+          },
+        },
+        items: {
+          include: {
+            ticket: { select: { name: true } },
+            attendees: {
+              where: { cancelledAt: null },
+              orderBy: { isLead: 'desc' },
+            },
+          },
+        },
+      },
+    });
+    if (!order) throw new Error(`Order ${orderId} not found`);
+
+    const attendees: TicketedEmailAttendee[] = await Promise.all(
+      order.items.flatMap((item) =>
+        item.attendees.map(async (attendee, idx) => ({
+          id: attendee.id,
+          fullName: attendee.fullName,
+          ticketName: item.ticket.name,
+          ticketCode: attendee.ticketCode,
+          cid: `ticket-qr-${attendee.id || idx}`,
+          qrPngBuffer: await generateTicketQrPngBuffer(attendee.ticketCode),
+        })),
+      ),
+    );
+
+    const eventDate = order.event.eventDate
+      ? new Date(order.event.eventDate).toLocaleDateString('en-IN', {
+          weekday: 'short',
+          day: 'numeric',
+          month: 'long',
+          year: 'numeric',
+        })
+      : '';
+
+    return {
+      orderId: order.id,
+      bookingId: order.bookingId,
+      buyerEmail: order.user.email ?? null,
+      eventTitle: order.event.title,
+      eventDate,
+      startTime: order.event.startTime ?? '',
+      endTime: order.event.endTime ?? '',
+      venueName: order.event.venueName ?? '',
+      city: order.event.city ?? '',
+      totalAmount: Number(order.totalAmount),
+      tierSummary: order.items.map((item) => ({
+        name: item.ticket.name,
+        quantity: item.quantity,
+        unitPrice: Number(item.unitPrice),
+      })),
       attendees,
     };
   }

@@ -195,10 +195,23 @@ export class RefundsService {
         });
       }
 
+      // Roll back community ticket allocation on ticketed events
+      if (order.communityEligibilityId) {
+        const totalCancelledQty = items.reduce((sum, reqItem) => sum + reqItem.quantity, 0);
+        if (totalCancelledQty > 0) {
+          await tx.$executeRaw`
+            UPDATE community_event_eligibilities
+            SET "soldCount" = GREATEST("soldCount" - ${totalCancelledQty}, 0),
+                "updatedAt" = NOW()
+            WHERE id = ${order.communityEligibilityId}
+          `;
+        }
+      }
+
       // Roll back coupon usage only on a full cancellation
       if (willBeFullyCancelled && order.couponId) {
         await tx.$executeRaw`
-          UPDATE coupons SET usage_count = GREATEST(usage_count - 1, 0)
+          UPDATE coupons SET "usageCount" = GREATEST("usageCount" - 1, 0)
           WHERE id = ${order.couponId}
         `;
       }

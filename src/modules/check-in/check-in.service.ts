@@ -338,7 +338,20 @@ export class CheckInService {
   async verifySession(token: string) {
     const session = await this.prisma.eventScannerSession.findUnique({
       where: { token },
-      include: { event: { select: { id: true, title: true, eventDate: true, startTime: true, endTime: true, venueName: true, city: true } } },
+      include: {
+        event: {
+          select: {
+            id: true,
+            kind: true,
+            title: true,
+            eventDate: true,
+            startTime: true,
+            endTime: true,
+            venueName: true,
+            city: true,
+          },
+        },
+      },
     });
 
     if (!session) throw new UnauthorizedException('Invalid scanner link');
@@ -403,7 +416,8 @@ export class CheckInService {
     if (attendee.cancelledAt)
       throw new BadRequestException('This ticket has been cancelled');
 
-    const communityName = this.extractCommunityName(attendee.orderItem.order);
+    const isTicketedOnly = attendee.orderItem.order.event.kind === 'TICKETED_ONLY';
+    const communityName = isTicketedOnly ? this.extractCommunityName(attendee.orderItem.order) : null;
 
     if (attendee.checkedInAt) {
       this.auditLogService.log({
@@ -428,8 +442,7 @@ export class CheckInService {
         checkedInAt: attendee.checkedInAt,
         ticketCodeSuffix: dto.ticketCode.slice(-4),
         gateName,
-        attendeeName: attendee.fullName,
-        communityName,
+        ...(isTicketedOnly ? { attendeeName: attendee.fullName, communityName } : {}),
         order: this.buildGroupView(attendee.orderItem),
       };
     }
@@ -462,8 +475,7 @@ export class CheckInService {
     return {
       alreadyCheckedIn: false,
       checkedInAt,
-      attendeeName: attendee.fullName,
-      communityName,
+      ...(isTicketedOnly ? { attendeeName: attendee.fullName, communityName } : {}),
       order: this.buildGroupView({ ...attendee.orderItem, attendees: siblings }),
     };
   }
@@ -558,14 +570,16 @@ export class CheckInService {
     if (session.expiresAt <= new Date()) throw new GoneException('This scanner session has expired');
 
     let orderId: string;
+    let matchedAttendeeName: string | undefined;
 
     if (params.ticketCode) {
       const attendee = await this.prisma.orderAttendee.findUnique({
         where: { ticketCode: params.ticketCode },
-        select: { orderItem: { select: { orderId: true } } },
+        select: { fullName: true, orderItem: { select: { orderId: true } } },
       });
       if (!attendee) throw new NotFoundException('Ticket not found');
       orderId = attendee.orderItem.orderId;
+      matchedAttendeeName = attendee.fullName;
     } else {
       const found = await this.prisma.order.findFirst({
         where: { bookingId: params.bookingId, eventId: session.eventId },
@@ -581,6 +595,7 @@ export class CheckInService {
         bookingId: true,
         eventId: true,
         status: true,
+        event: { select: { kind: true } },
         communityEligibility: {
           select: {
             hostProfile: { select: { communityName: true, displayName: true } },
@@ -602,14 +617,15 @@ export class CheckInService {
     if (!order || order.eventId !== session.eventId)
       throw new NotFoundException('Booking not found for this event');
 
-    const communityName = this.extractCommunityName(order);
-    const firstAttendee = order.items[0]?.attendees?.[0];
+    const isTicketedOnly = order.event?.kind === 'TICKETED_ONLY';
+    const communityName = isTicketedOnly ? this.extractCommunityName(order) : null;
+    const firstAttendee =
+      matchedAttendeeName ?? order.items.flatMap((it) => it.attendees)[0]?.fullName;
 
     return {
       bookingCode: order.bookingId,
       orderStatus: order.status,
-      ...(firstAttendee?.fullName ? { attendeeName: firstAttendee.fullName } : {}),
-      communityName,
+      ...(isTicketedOnly ? { ...(firstAttendee ? { attendeeName: firstAttendee } : {}), communityName } : {}),
       items: order.items.map((item) => ({
         orderItemId: item.id,
         ticketType: item.ticket.name,

@@ -16,7 +16,11 @@ import { refundCompletedTemplate } from './templates/refund-completed.template';
 import { refundFailedTemplate } from './templates/refund-failed.template';
 import { eventCancelledAttendeeTemplate } from './templates/event-cancelled-attendee.template';
 import { eventVenueChangedTemplate } from './templates/event-venue-changed.template';
-import { ticketConfirmationTemplate } from './templates/ticket-confirmation.template';
+import {
+  ticketConfirmationTemplate,
+  ticketedOrderConfirmationTemplate,
+  type TicketedConfirmationEmailContent,
+} from './templates/ticket-confirmation.template';
 import { newHostSignupTemplate } from './templates/new-host-signup.template';
 import { newBrandSignupTemplate } from './templates/new-brand-signup.template';
 import { sponsorshipSubmittedTemplate } from './templates/sponsorship-submitted.template';
@@ -83,6 +87,58 @@ export class MailService {
     } else {
       this.logger.log(`Ticket confirmation email sent to ${to}`);
     }
+  }
+
+  buildTicketedOrderEmailPayload(params: {
+    to: string;
+    content: TicketedConfirmationEmailContent;
+    inlineQrs: Array<{ cid: string; buffer: Buffer }>;
+    ticketsPdfBuffer?: Buffer;
+  }) {
+    const attachments: Array<{
+      filename: string;
+      content: Buffer;
+      contentType?: string;
+      contentId?: string;
+    }> = [
+      ...params.inlineQrs.map((qr, idx) => ({
+        filename: `ticket-qr-${idx + 1}.png`,
+        content: qr.buffer,
+        contentType: 'image/png',
+        contentId: qr.cid,
+      })),
+    ];
+
+    if (params.ticketsPdfBuffer) {
+      attachments.push({
+        filename: 'tickets.pdf',
+        content: params.ticketsPdfBuffer,
+        contentType: 'application/pdf',
+      });
+    }
+
+    return {
+      from: this.from,
+      to: params.to,
+      subject: `Your tickets for ${params.content.eventTitle} — Meetday`,
+      html: ticketedOrderConfirmationTemplate(params.content),
+      attachments,
+    };
+  }
+
+  async sendTicketedOrderConfirmation(params: {
+    to: string;
+    content: TicketedConfirmationEmailContent;
+    inlineQrs: Array<{ cid: string; buffer: Buffer }>;
+    ticketsPdfBuffer?: Buffer;
+  }): Promise<void> {
+    const payload = this.buildTicketedOrderEmailPayload(params);
+    const { error } = await this.resend.emails.send(payload);
+    if (error) {
+      this.logger.error(`Failed to send ticketed confirmation to ${params.to}: ${error.message}`);
+      throw new Error(`Email send failed: ${error.message}`);
+    }
+    this.logger.log(`Ticketed confirmation email sent to ${params.to}`);
   }
 
   async sendKycFailed(to: string, hostName: string, reason: string | null): Promise<void> {

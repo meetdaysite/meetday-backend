@@ -53,6 +53,7 @@ export const envSchema = z.object({
   RATE_LIMIT_ENABLED: z.string().default('true').transform((v) => v !== 'false'),
   IP_WHITELIST: z.string().default('127.0.0.1,::1'),
   RAZORPAY_WEBHOOK_SECRET: z.string().optional(), // required in production; omit locally to skip signature check
+  RAZORPAY_PAYMENT_WEBHOOK_SECRET: z.string().optional(), // dedicated secret for POST /payments/webhook; falls back to RAZORPAY_WEBHOOK_SECRET
   RAZORPAY_X_ACCOUNT_NUMBER: z.string().optional(), // platform's Razorpay X current account; required to trigger payouts
   RAZORPAY_PAYOUT_WEBHOOK_SECRET: z.string().optional(), // omit locally to skip payout webhook verification
 
@@ -84,6 +85,12 @@ export const envSchema = z.object({
 
   // Comma-separated extra reserved slugs for admin ticketed-only events
   RESERVED_EVENT_SLUGS: z.string().optional(),
+
+  // Dedicated HMAC secret for signing community ticketing access tokens (min 32 chars).
+  // Falls back to an HMAC-derived key from ENCRYPTION_KEY when omitted.
+  COMMUNITY_TICKETING_SECRET: z.string().min(32).optional(),
+  TICKETED_MAX_QTY_PER_ORDER: z.coerce.number().int().min(1).max(50).default(10),
+  TICKETED_GST_MODE: z.enum(['INCLUSIVE', 'ADD']).default('INCLUSIVE'),
 });
 
 export type Env = z.infer<typeof envSchema>;

@@ -3,7 +3,9 @@ import {
   Controller,
   Delete,
   Get,
+  Headers,
   HttpCode,
+  HttpException,
   HttpStatus,
   Param,
   ParseIntPipe,
@@ -11,8 +13,11 @@ import {
   Patch,
   Post,
   Query,
+  Req,
+  Res,
   UseGuards,
 } from '@nestjs/common';
+import type { Request, Response } from 'express';
 import {
   ApiBadRequestResponse,
   ApiBearerAuth,
@@ -46,6 +51,7 @@ import { BrowseEventsQueryDto } from './dto/browse-events-query.dto';
 import { CancelEventDto } from './dto/cancel-event.dto';
 import { VibeMatchDto } from './dto/vibe-match.dto';
 import { ListSavedEventsQueryDto } from './dto/list-saved-events-query.dto';
+import { VerifyCommunityCodeDto } from './dto/verify-community-code.dto';
 
 @ApiTags('Events')
 @ApiBearerAuth('firebase-token')
@@ -89,6 +95,62 @@ export class EventsController {
   @ApiNotFoundResponse({ description: 'Event not found.' })
   getTicketedEventBySlug(@Param('slug') slug: string) {
     return this.eventsService.getTicketedEventBySlug(slug);
+  }
+
+  @Post('ticketed/:slug/verify-code')
+  @Public()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Verify a community access code for a ticketed event',
+    description:
+      'Rate-limited per IP and slug. Returns a 2-hour signed access token and community display name on success, ' +
+      'or a generic 401 Invalid code error on any failure.',
+  })
+  async verifyTicketedEventCode(
+    @Param('slug') slug: string,
+    @Body() dto: VerifyCommunityCodeDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const forwarded = req.headers['x-forwarded-for'];
+    const forwardedList = (Array.isArray(forwarded) ? forwarded.join(',') : forwarded ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    // Cloud Run appends the verified client peer IP at the end of X-Forwarded-For,
+    // so taking the rightmost entry prevents client-supplied leftmost header spoofing.
+    const rawIp = forwardedList.length > 0 ? forwardedList[forwardedList.length - 1] : undefined;
+    const clientIp = (rawIp ?? req.ip ?? req.socket?.remoteAddress ?? 'unknown').replace(
+      /^::ffff:/,
+      '',
+    );
+    try {
+      return await this.eventsService.verifyCommunityCode(slug, dto.code, clientIp);
+    } catch (err) {
+      if (err instanceof HttpException && err.getStatus() === HttpStatus.TOO_MANY_REQUESTS) {
+        const resp = err.getResponse() as { retryAfterSeconds?: number } | string;
+        const retryAfter =
+          typeof resp === 'object' && typeof resp?.retryAfterSeconds === 'number'
+            ? resp.retryAfterSeconds
+            : 600;
+        res.setHeader('Retry-After', String(retryAfter));
+      }
+      throw err;
+    }
+  }
+
+  @Get('ticketed/:slug/tickets')
+  @Public()
+  @ApiOperation({
+    summary: 'Get gated ticket tiers for a verified community session on a ticketed event',
+    description:
+      'Requires valid x-community-access token matching the event and an active eligibility record.',
+  })
+  getTicketedEventTickets(
+    @Param('slug') slug: string,
+    @Headers('x-community-access') accessToken?: string,
+  ) {
+    return this.eventsService.getTicketedEventTickets(slug, accessToken);
   }
 
   @Get('saved')

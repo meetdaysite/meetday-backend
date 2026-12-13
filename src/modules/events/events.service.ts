@@ -1,10 +1,17 @@
 import {
   BadRequestException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
+  ServiceUnavailableException,
+  UnauthorizedException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import * as crypto from 'crypto';
 import { EventKind, EventStatus, Prisma, Visibility } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { StorageService } from '../../common/storage/storage.service';
@@ -39,6 +46,7 @@ export class EventsService {
     private readonly auditLogService: AuditLogService,
     private readonly redisService: RedisService,
     private readonly refundsService: RefundsService,
+    @Optional() private readonly configService?: ConfigService,
   ) {}
 
   private async withSignedMedia<T extends { media: Array<{ url: string }> }>(
@@ -1287,4 +1295,402 @@ export class EventsService {
     return event;
   }
 
+  private getTicketingSecret(): string {
+    return (
+      this.configService?.get<string>('ticketing.accessTokenSecret') ??
+      'meetday-test-ticketing-secret-fallback-32chars'
+    );
+  }
+
+  private getMaxQuantityPerOrder(): number {
+    return this.configService?.get<number>('ticketing.maxQuantityPerOrder') ?? 10;
+  }
+
+  private getTokenTtlSeconds(): number {
+    return this.configService?.get<number>('ticketing.accessTokenTtlSeconds') ?? 7200;
+  }
+
+  private signCommunityAccessToken(payload: {
+    eventId: string;
+    eligibilityId: string;
+    iat: number;
+    exp: number;
+  }): string {
+    const headerB64 = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const signingInput = `${headerB64}.${payloadB64}`;
+    const signatureB64 = crypto
+      .createHmac('sha256', this.getTicketingSecret())
+      .update(signingInput)
+      .digest('base64url');
+    return `${signingInput}.${signatureB64}`;
+  }
+
+  private verifyCommunityAccessToken(token?: string): {
+    eventId: string;
+    eligibilityId: string;
+    exp: number;
+  } {
+    if (!token || typeof token !== 'string') {
+      throw new UnauthorizedException('Community access token required');
+    }
+    const parts = token.trim().split('.');
+    if (parts.length !== 3) {
+      throw new UnauthorizedException('Invalid community access token');
+    }
+    const [headerB64, payloadB64, sigB64] = parts;
+    const expectedSig = crypto
+      .createHmac('sha256', this.getTicketingSecret())
+      .update(`${headerB64}.${payloadB64}`)
+      .digest('base64url');
+
+    const providedBuf = Buffer.from(sigB64);
+    const expectedBuf = Buffer.from(expectedSig);
+    if (
+      providedBuf.length !== expectedBuf.length ||
+      !crypto.timingSafeEqual(providedBuf, expectedBuf)
+    ) {
+      throw new UnauthorizedException('Invalid community access token');
+    }
+
+    let parsed: { eventId?: unknown; eligibilityId?: unknown; exp?: unknown };
+    try {
+      parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    } catch {
+      throw new UnauthorizedException('Invalid community access token');
+    }
+
+    if (
+      typeof parsed.eventId !== 'string' ||
+      typeof parsed.eligibilityId !== 'string' ||
+      typeof parsed.exp !== 'number'
+    ) {
+      throw new UnauthorizedException('Invalid community access token');
+    }
+
+    if (parsed.exp <= Math.floor(Date.now() / 1000)) {
+      throw new UnauthorizedException('Community access token expired');
+    }
+
+    return {
+      eventId: parsed.eventId,
+      eligibilityId: parsed.eligibilityId,
+      exp: parsed.exp,
+    };
+  }
+
+  private async withRedisFailClosed<T>(op: () => Promise<T>): Promise<T> {
+    const TIMEOUT_MS = 2000;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        op(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Redis timeout')), TIMEOUT_MS);
+        }),
+      ]);
+    } catch (err) {
+      if (err instanceof HttpException) throw err;
+      this.logger.error('Community code rate-limiter unavailable (failing closed)');
+      throw new ServiceUnavailableException(
+        'Verification temporarily unavailable. Please try again shortly.',
+      );
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async checkVerifyCodeRateLimit(clientIp: string, slug: string): Promise<void> {
+    const MAX_FAILED_ATTEMPTS = 20; // per IP + slug per 10 min (allows shared college Wi-Fi typos without failing)
+    const MAX_TOTAL_ATTEMPTS = 100; // generous total cap per IP + slug per 10 min across valid codes
+    const WINDOW_SECONDS = 600;
+    const LOCKOUT_SECONDS = 1800;
+
+    const ipKey = clientIp || 'unknown';
+    const lockKey = `ticket_code_lock:${ipKey}:${slug}`;
+    const failKey = `ticket_code_rl:${ipKey}:${slug}`;
+    const totalKey = `ticket_code_total:${ipKey}:${slug}`;
+
+    await this.withRedisFailClosed(async () => {
+      if (await this.redisService.exists(lockKey)) {
+        const lockTtl = await this.redisService.ttl(lockKey);
+        const retryAfterSeconds = lockTtl > 0 ? lockTtl : LOCKOUT_SECONDS;
+        throw new HttpException(
+          {
+            statusCode: HttpStatus.TOO_MANY_REQUESTS,
+            message: `Too many attempts. Please wait ${retryAfterSeconds} seconds and try again.`,
+            retryAfterSeconds,
+          },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+
+      const failCount = (await this.redisService.get<number>(failKey)) ?? 0;
+      if (failCount >= MAX_FAILED_ATTEMPTS) {
+        const remainingTtl = await this.redisService.ttl(failKey);
+        const retryAfterSeconds = remainingTtl > 0 ? remainingTtl : WINDOW_SECONDS;
+        throw new HttpException(
+          {
+            statusCode: HttpStatus.TOO_MANY_REQUESTS,
+            message: `Too many attempts. Please wait ${retryAfterSeconds} seconds and try again.`,
+            retryAfterSeconds,
+          },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+
+      const totalCount = await this.redisService.incr(totalKey);
+      if (totalCount === 1) {
+        await this.redisService.expire(totalKey, WINDOW_SECONDS);
+      }
+      if (totalCount > MAX_TOTAL_ATTEMPTS) {
+        const remainingTtl = await this.redisService.ttl(totalKey);
+        const retryAfterSeconds = remainingTtl > 0 ? remainingTtl : WINDOW_SECONDS;
+        throw new HttpException(
+          {
+            statusCode: HttpStatus.TOO_MANY_REQUESTS,
+            message: `Too many attempts. Please wait ${retryAfterSeconds} seconds and try again.`,
+            retryAfterSeconds,
+          },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+    });
+  }
+
+  private async recordVerifyCodeFailure(clientIp: string, slug: string): Promise<void> {
+    const WINDOW_SECONDS = 600;
+    const LOCKOUT_THRESHOLD = 30;
+    const LOCKOUT_SECONDS = 1800;
+
+    const ipKey = clientIp || 'unknown';
+    const failKey = `ticket_code_rl:${ipKey}:${slug}`;
+    const lockKey = `ticket_code_lock:${ipKey}:${slug}`;
+
+    await this.withRedisFailClosed(async () => {
+      const failCount = await this.redisService.incr(failKey);
+      if (failCount === 1) {
+        await this.redisService.expire(failKey, WINDOW_SECONDS);
+      }
+      if (failCount >= LOCKOUT_THRESHOLD) {
+        await this.redisService.set(lockKey, '1', LOCKOUT_SECONDS);
+      }
+    });
+  }
+
+  async verifyCommunityCode(slug: string, rawCode: string, clientIp: string) {
+    const normalizedSlug = slug.trim().toLowerCase();
+    await this.checkVerifyCodeRateLimit(clientIp, normalizedSlug);
+
+    const normalizedCode = (rawCode ?? '').trim().toUpperCase();
+    const candidateDigest = crypto.createHash('sha256').update(normalizedCode).digest();
+    const dummyDigest = crypto.createHash('sha256').update('__MEETDAY_DUMMY_CODE__').digest();
+
+    const event = await this.prisma.event.findFirst({
+      where: {
+        slug: normalizedSlug,
+        kind: EventKind.TICKETED_ONLY,
+        status: EventStatus.PUBLISHED,
+      },
+      select: {
+        id: true,
+        communityEligibilities: {
+          select: {
+            id: true,
+            communityCode: true,
+            isActive: true,
+            hostProfile: {
+              select: {
+                communityName: true,
+                displayName: true,
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const candidates = event?.communityEligibilities ?? [];
+    let matched: (typeof candidates)[number] | null = null;
+
+    if (candidates.length === 0 || !normalizedCode) {
+      crypto.timingSafeEqual(candidateDigest, dummyDigest);
+    } else {
+      for (const el of candidates) {
+        const rowDigest = crypto.createHash('sha256').update(el.communityCode).digest();
+        const isMatch = crypto.timingSafeEqual(candidateDigest, rowDigest);
+        if (isMatch && el.isActive && !matched) {
+          matched = el;
+        }
+      }
+    }
+
+    if (!event || !matched) {
+      await this.recordVerifyCodeFailure(clientIp, normalizedSlug);
+      throw new UnauthorizedException('Invalid code');
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ttlSeconds = this.getTokenTtlSeconds();
+    const exp = nowSec + ttlSeconds;
+    const accessToken = this.signCommunityAccessToken({
+      eventId: event.id,
+      eligibilityId: matched.id,
+      iat: nowSec,
+      exp,
+    });
+
+    return {
+      accessToken,
+      expiresAt: new Date(exp * 1000).toISOString(),
+      expiresInSeconds: ttlSeconds,
+      communityName:
+        matched.hostProfile.communityName || matched.hostProfile.displayName || 'Community Partner',
+    };
+  }
+
+  async getTicketedEventTickets(slug: string, accessToken?: string) {
+    const payload = this.verifyCommunityAccessToken(accessToken);
+    const normalizedSlug = slug.trim().toLowerCase();
+
+    const event = await this.prisma.event.findFirst({
+      where: {
+        slug: normalizedSlug,
+        kind: EventKind.TICKETED_ONLY,
+        status: EventStatus.PUBLISHED,
+      },
+      select: {
+        id: true,
+        slug: true,
+        tickets: {
+          orderBy: { price: 'asc' },
+          select: {
+            id: true,
+            name: true,
+            description: true,
+            price: true,
+            isFree: true,
+            totalCapacity: true,
+            soldCount: true,
+          },
+        },
+      },
+    });
+
+    if (!event) {
+      throw new NotFoundException('Event not found');
+    }
+    if (payload.eventId !== event.id) {
+      throw new ForbiddenException('Access token is not valid for this event');
+    }
+
+    const eligibility = await this.prisma.communityEventEligibility.findUnique({
+      where: { id: payload.eligibilityId },
+      select: {
+        id: true,
+        eventId: true,
+        isActive: true,
+        maxTickets: true,
+        soldCount: true,
+        hostProfile: {
+          select: {
+            communityName: true,
+            displayName: true,
+          },
+        },
+      },
+    });
+
+    if (!eligibility || eligibility.eventId !== event.id || !eligibility.isActive) {
+      throw new ForbiddenException('Community access is no longer active');
+    }
+
+    const remainingCap =
+      eligibility.maxTickets !== null
+        ? Math.max(0, eligibility.maxTickets - eligibility.soldCount)
+        : null;
+
+    return {
+      eventId: event.id,
+      slug: event.slug,
+      communityName:
+        eligibility.hostProfile.communityName ||
+        eligibility.hostProfile.displayName ||
+        'Community Partner',
+      remainingCap,
+      maxQuantityPerOrder: this.getMaxQuantityPerOrder(),
+      expiresAt: new Date(payload.exp * 1000).toISOString(),
+      tiers: event.tickets.map((t) => {
+        const available = Math.max(0, t.totalCapacity - t.soldCount);
+        return {
+          id: t.id,
+          name: t.name,
+          description: t.description,
+          price: Number(t.price),
+          isFree: t.isFree,
+          available,
+          isSoldOut: available <= 0,
+        };
+      }),
+    };
+  }
+
+  /**
+   * Validates the x-community-access token for order/coupon operations on a TICKETED_ONLY event.
+   * Always throws ForbiddenException (403) when the token is missing, invalid, expired,
+   * scoped to a different event, or backed by an inactive eligibility record.
+   */
+  async assertCommunityAccessForOrder(eventId: string, accessToken?: string) {
+    let payload: { eventId: string; eligibilityId: string; exp: number };
+    try {
+      payload = this.verifyCommunityAccessToken(accessToken);
+    } catch (err) {
+      const msg =
+        err instanceof UnauthorizedException
+          ? err.message
+          : 'Valid community access token required';
+      throw new ForbiddenException(msg);
+    }
+
+    if (payload.eventId !== eventId) {
+      throw new ForbiddenException('Access token is not valid for this event');
+    }
+
+    const eligibility = await this.prisma.communityEventEligibility.findUnique({
+      where: { id: payload.eligibilityId },
+      select: {
+        id: true,
+        eventId: true,
+        hostProfileId: true,
+        communityCode: true,
+        maxTickets: true,
+        soldCount: true,
+        isActive: true,
+        hostProfile: {
+          select: {
+            communityName: true,
+            displayName: true,
+          },
+        },
+      },
+    });
+
+    if (!eligibility || eligibility.eventId !== eventId || !eligibility.isActive) {
+      throw new ForbiddenException('Community access is no longer active');
+    }
+
+    return {
+      id: eligibility.id,
+      eventId: eligibility.eventId,
+      hostProfileId: eligibility.hostProfileId,
+      communityCode: eligibility.communityCode,
+      maxTickets: eligibility.maxTickets,
+      soldCount: eligibility.soldCount,
+      communityName:
+        eligibility.hostProfile.communityName ||
+        eligibility.hostProfile.displayName ||
+        'Community Partner',
+      maxQuantityPerOrder: this.getMaxQuantityPerOrder(),
+    };
+  }
 }

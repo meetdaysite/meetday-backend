@@ -570,4 +570,93 @@ describe('CheckInService', () => {
     });
   });
 
+  // ── Slice 4: TICKETED_ONLY vs HOST_EVENT scan/lookup shapes ──────────────
+
+  describe('Slice 4: TICKETED_ONLY vs HOST_EVENT scan & lookup fields', () => {
+    const scanDto = { scannerToken: 'valid-token-abc', ticketCode: 'QR-UUID-001' };
+
+    beforeEach(() => {
+      prisma.eventScannerSession.findUnique.mockResolvedValue({
+        ...activeSession,
+        token: 'valid-token-abc',
+      });
+    });
+
+    it('includes attendeeName and communityName for TICKETED_ONLY scans and omits them for HOST_EVENT scans', async () => {
+      const ticketedAttendee = {
+        id: 'att-1',
+        ticketCode: 'QR-UUID-001',
+        checkedInAt: null,
+        fullName: 'Aarav Mehta',
+        isLead: true,
+        orderItemId: 'oi-1',
+        scannedBySession: null,
+        orderItem: {
+          orderId: 'order-1',
+          ticket: { name: 'VIP Pass' },
+          attendees: [{ id: 'att-1', checkedInAt: null }],
+          order: {
+            bookingId: 'MDAY-1234-5678',
+            eventId,
+            status: 'CONFIRMED',
+            event: { status: 'PUBLISHED', kind: 'TICKETED_ONLY' },
+            communityEligibility: {
+              hostProfile: { communityName: 'Tech Runners', displayName: 'TR' },
+            },
+          },
+        },
+      };
+
+      prisma.orderAttendee.findUnique.mockResolvedValue(ticketedAttendee);
+      prisma.orderAttendee.update.mockResolvedValue({ ...ticketedAttendee, checkedInAt: new Date() });
+      prisma.orderAttendee.findMany.mockResolvedValue([{ id: 'att-1', checkedInAt: new Date() }]);
+
+      const ticketedRes = await service.scanTicket(scanDto);
+      expect(ticketedRes).toMatchObject({
+        alreadyCheckedIn: false,
+        attendeeName: 'Aarav Mehta',
+        communityName: 'Tech Runners',
+      });
+      expect(ticketedRes.order.ticketType).toBe('VIP Pass');
+
+      // Now HOST_EVENT scan keeps legacy response shape without attendeeName / communityName
+      const hostAttendee = {
+        ...ticketedAttendee,
+        orderItem: {
+          ...ticketedAttendee.orderItem,
+          order: {
+            ...ticketedAttendee.orderItem.order,
+            event: { status: 'PUBLISHED', kind: 'HOST_EVENT' },
+            communityEligibility: null,
+          },
+        },
+      };
+      prisma.orderAttendee.findUnique.mockResolvedValue(hostAttendee);
+      const hostRes = await service.scanTicket(scanDto);
+      expect(hostRes).not.toHaveProperty('attendeeName');
+      expect(hostRes).not.toHaveProperty('communityName');
+      expect(hostRes.order.ticketType).toBe('VIP Pass');
+    });
+
+    it('rejects cancelled ticket with clear message', async () => {
+      prisma.orderAttendee.findUnique.mockResolvedValue({
+        id: 'att-c',
+        ticketCode: 'QR-CANCELLED',
+        checkedInAt: null,
+        cancelledAt: new Date(),
+        fullName: 'Aarav',
+        orderItemId: 'oi-1',
+        orderItem: {
+          ticket: { name: 'VIP' },
+          attendees: [],
+          order: { bookingId: 'MDAY-C', eventId, status: 'CONFIRMED', event: { status: 'PUBLISHED', kind: 'TICKETED_ONLY' } },
+        },
+      });
+
+      await expect(
+        service.scanTicket({ scannerToken: 'valid-token-abc', ticketCode: 'QR-CANCELLED' }),
+      ).rejects.toThrow('This ticket has been cancelled');
+    });
+  });
+
 });

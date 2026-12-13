@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Param,
@@ -250,8 +251,10 @@ Rate-limited to **10 requests per minute** per user.
   createOrder(
     @GetUser('id') userId: string,
     @Body() dto: CreateOrderDto,
+    @Headers('x-community-access') communityAccessToken?: string,
+    @GetUser('emailVerified') emailVerified?: boolean,
   ) {
-    return this.ordersService.createOrder(userId, dto);
+    return this.ordersService.createOrder(userId, dto, communityAccessToken, emailVerified === true);
   }
 
   // ── POST /orders/validate-coupon ────────────────────────────────────────────
@@ -337,8 +340,9 @@ This endpoint performs all the same coupon checks as \`POST /orders\` (active, t
   validateCoupon(
     @GetUser('id') userId: string,
     @Body() dto: ValidateCouponDto,
+    @Headers('x-community-access') communityAccessToken?: string,
   ) {
-    return this.ordersService.validateCoupon(userId, dto);
+    return this.ordersService.validateCoupon(userId, dto, communityAccessToken);
   }
 
   // ── POST /orders/:id/mock-confirm ───────────────────────────────────────────
@@ -439,6 +443,20 @@ Use this endpoint when **all tickets in the order are free** (\`isFree: true\`).
     @GetUser('id') userId: string,
   ) {
     return this.ordersService.confirmFreeOrder(id, userId);
+  }
+
+  @Post(':id/cancel-pending')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Release a pending unpaid order hold',
+    description:
+      'Cancels a PENDING_PAYMENT order owned by the authenticated buyer and immediately releases held ticket inventory, community quota, and coupon usage.',
+  })
+  cancelPendingOrder(
+    @Param('id', ParseUUIDPipe) id: string,
+    @GetUser('id') userId: string,
+  ) {
+    return this.ordersService.cancelPendingOrder(id, userId);
   }
 
   // ── GET /orders/me ──────────────────────────────────────────────────────────
@@ -582,6 +600,41 @@ Use this endpoint when **all tickets in the order are free** (\`isFree: true\`).
     @GetUser('id') userId: string,
   ) {
     return this.ordersService.getTicketDownloadUrl(id, userId);
+  }
+
+  @Get(':id/tickets')
+  @ApiOperation({
+    summary: 'List confirmed order QR tickets for buyer',
+    description:
+      'Returns non-cancelled attendee tickets (ticketCode, tierName, attendeeName, checkedInAt) for a confirmed order owned by the buyer.',
+  })
+  @ApiParam({ name: 'id', description: 'UUID of the order.' })
+  @ApiUnauthorizedResponse({ schema: { example: ERROR_401 } })
+  @ApiForbiddenResponse({ schema: { example: ERROR_403_OWN } })
+  @ApiNotFoundResponse({ schema: { example: ERROR_404_ORDER } })
+  getOrderTickets(
+    @Param('id', ParseUUIDPipe) id: string,
+    @GetUser('id') userId: string,
+  ) {
+    return this.ordersService.getOrderTickets(id, userId);
+  }
+
+  @Post(':id/resend-email')
+  @Throttle({ default: { ttl: 60_000, limit: 3 } })
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Resend ticket confirmation email for an order',
+    description: 'Re-queues the ticket confirmation email for a confirmed order owned by the buyer (rate limited).',
+  })
+  @ApiParam({ name: 'id', description: 'UUID of the order.' })
+  @ApiUnauthorizedResponse({ schema: { example: ERROR_401 } })
+  @ApiForbiddenResponse({ schema: { example: ERROR_403_OWN } })
+  @ApiNotFoundResponse({ schema: { example: ERROR_404_ORDER } })
+  resendTicketEmail(
+    @Param('id', ParseUUIDPipe) id: string,
+    @GetUser('id') userId: string,
+  ) {
+    return this.ordersService.resendTicketEmail(id, userId);
   }
 
   // ── GET /orders/:id/invoice ─────────────────────────────────────────────────

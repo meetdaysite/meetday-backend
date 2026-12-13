@@ -200,4 +200,50 @@ describe('TicketPdfService', () => {
       expect(recipients.map((r) => r.email).sort()).toEqual(['a@x.com', 'b@x.com']);
     });
   });
+
+  // ── loadTicketedEmailData ─────────────────────────────────────────────────
+
+  describe('loadTicketedEmailData()', () => {
+    it('builds N unique QR buffers from attendee.ticketCode with PNG headers', async () => {
+      prisma.order.findUnique.mockResolvedValue({
+        id: orderId,
+        bookingId: 'MDAY-1111-2222',
+        totalAmount: 900,
+        user: { email: 'buyer@example.com' },
+        event: {
+          title: 'Community Fest',
+          eventDate: new Date('2026-12-20T00:00:00.000Z'),
+          startTime: '18:00',
+          endTime: '22:00',
+          venueName: 'Open Arena',
+          city: 'Bengaluru',
+        },
+        items: [
+          {
+            quantity: 3,
+            unitPrice: 300,
+            ticket: { name: 'VIP Pass' },
+            attendees: [
+              { id: 'att-1', fullName: 'Asha', ticketCode: 'code-uuid-1' },
+              { id: 'att-2', fullName: 'Asha', ticketCode: 'code-uuid-2' },
+              { id: 'att-3', fullName: 'Asha', ticketCode: 'code-uuid-3' },
+            ],
+          },
+        ],
+      });
+
+      const data = await service.loadTicketedEmailData(orderId);
+      expect(data.attendees).toHaveLength(3);
+      expect(new Set(data.attendees.map((a) => a.ticketCode)).size).toBe(3);
+      expect(new Set(data.attendees.map((a) => a.cid)).size).toBe(3);
+      expect(
+        data.attendees.every(
+          (a) =>
+            Buffer.isBuffer(a.qrPngBuffer) &&
+            a.qrPngBuffer.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])),
+        ),
+      ).toBe(true);
+      expect(data.attendees[0].qrPngBuffer.equals(data.attendees[1].qrPngBuffer)).toBe(false);
+    });
+  });
 });

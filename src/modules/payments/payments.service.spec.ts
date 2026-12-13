@@ -14,9 +14,11 @@ import { ConfigService } from '@nestjs/config';
 
 // Mock Razorpay before it is imported
 const mockRazorpayCreate = jest.fn();
+const mockRazorpayRefund = jest.fn();
 jest.mock('razorpay', () =>
   jest.fn().mockImplementation(() => ({
     orders: { create: mockRazorpayCreate },
+    payments: { refund: mockRazorpayRefund },
   })),
 );
 
@@ -28,20 +30,29 @@ function makePrisma() {
       findUnique: jest.fn(),
       update: jest.fn(),
     },
+    refund: {
+      findFirst: jest.fn(),
+    },
   } as any;
 }
 
 const KEY_ID = 'rzp_test_key';
 const KEY_SECRET = 'rzp_test_secret';
+const WEBHOOK_SECRET = 'rzp_webhook_secret';
 
 const mockConfig = {
-  get: jest.fn((key: string) => {
+  get: jest.fn((key: string): string | undefined => {
     if (key === 'razorpay.keyId') return KEY_ID;
     if (key === 'razorpay.keySecret') return KEY_SECRET;
+    if (key === 'razorpay.webhookSecret') return WEBHOOK_SECRET;
     return undefined;
   }),
 };
-const mockOrders = { confirmOrder: jest.fn() };
+const mockOrders = {
+  confirmOrder: jest.fn(),
+  handleCapturedPaymentWebhook: jest.fn(),
+  recordLatePaymentRefund: jest.fn(),
+};
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
 
@@ -63,6 +74,12 @@ describe('PaymentsService', () => {
   beforeEach(async () => {
     prisma = makePrisma();
     jest.clearAllMocks();
+    mockConfig.get.mockImplementation((key: string): string | undefined => {
+      if (key === 'razorpay.keyId') return KEY_ID;
+      if (key === 'razorpay.keySecret') return KEY_SECRET;
+      if (key === 'razorpay.webhookSecret') return WEBHOOK_SECRET;
+      return undefined;
+    });
 
     const module = await Test.createTestingModule({
       providers: [
@@ -178,6 +195,178 @@ describe('PaymentsService', () => {
 
       expect(mockOrders.confirmOrder).toHaveBeenCalledWith(orderId, userId, rzpPaymentId);
       expect(result).toMatchObject({ status: 'CONFIRMED' });
+    });
+
+    it('is idempotent when webhook already confirmed the order with the same razorpayPaymentId', async () => {
+      prisma.order.findUnique.mockResolvedValue({
+        id: orderId,
+        userId,
+        razorpayOrderId: rzpOrderId,
+        status: 'CONFIRMED',
+        razorpayPaymentId: rzpPaymentId,
+      });
+
+      const result = await service.verifyPayment(userId, dto);
+      expect(result).toEqual({ message: 'Order confirmed' });
+      expect(mockOrders.confirmOrder).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── handleRazorpayWebhook ────────────────────────────────────────────────
+
+  describe('handleRazorpayWebhook', () => {
+    const capturedBody = Buffer.from(
+      JSON.stringify({
+        event: 'payment.captured',
+        payload: {
+          payment: {
+            entity: {
+              id: rzpPaymentId,
+              order_id: rzpOrderId,
+            },
+          },
+        },
+      }),
+    );
+
+    const signWebhook = (raw: Buffer) =>
+      createHmac('sha256', WEBHOOK_SECRET).update(raw).digest('hex');
+
+    it('rejects missing or invalid X-Razorpay-Signature', async () => {
+      await expect(service.handleRazorpayWebhook(capturedBody, undefined)).rejects.toThrow(
+        UnauthorizedException,
+      );
+      await expect(service.handleRazorpayWebhook(capturedBody, 'deadbeef')).rejects.toThrow(
+        UnauthorizedException,
+      );
+      expect(mockOrders.handleCapturedPaymentWebhook).not.toHaveBeenCalled();
+    });
+
+    it('handles payment.failed as a verified no-op without mutating order state', async () => {
+      const failedBody = Buffer.from(
+        JSON.stringify({
+          event: 'payment.failed',
+          payload: {
+            payment: {
+              entity: { id: rzpPaymentId, order_id: rzpOrderId, error_description: 'Bank declined' },
+            },
+          },
+        }),
+      );
+
+      const res = await service.handleRazorpayWebhook(failedBody, signWebhook(failedBody));
+      expect(res).toEqual({ status: 'ok', handled: 'payment.failed' });
+      expect(mockOrders.handleCapturedPaymentWebhook).not.toHaveBeenCalled();
+    });
+
+    it('confirms idempotently via OrdersService.handleCapturedPaymentWebhook on valid payment.captured', async () => {
+      mockOrders.handleCapturedPaymentWebhook.mockResolvedValue({
+        outcome: 'confirmed',
+        orderId,
+      });
+
+      const res = await service.handleRazorpayWebhook(capturedBody, signWebhook(capturedBody));
+      expect(res).toEqual({ status: 'ok', outcome: 'confirmed', orderId });
+      expect(mockOrders.handleCapturedPaymentWebhook).toHaveBeenCalledWith(rzpOrderId, rzpPaymentId);
+    });
+
+    it('triggers automatic Razorpay refund and records it when late payment has no remaining capacity', async () => {
+      mockOrders.handleCapturedPaymentWebhook.mockResolvedValue({
+        outcome: 'late_no_capacity',
+        orderId,
+        userId,
+        amountPaise: 50000,
+        eventTitle: 'Concert',
+      });
+      prisma.refund.findFirst.mockResolvedValue(null);
+      mockRazorpayRefund.mockResolvedValue({ id: 'rfnd_auto123' });
+
+      const res = await service.handleRazorpayWebhook(capturedBody, signWebhook(capturedBody));
+      expect(mockRazorpayRefund).toHaveBeenCalledWith(rzpPaymentId, {
+        amount: 50000,
+        speed: 'optimum',
+        notes: { reason: 'LATE_PAYMENT_CAPACITY_EXHAUSTED', orderId },
+      });
+      expect(mockOrders.recordLatePaymentRefund).toHaveBeenCalledWith({
+        orderId,
+        userId,
+        razorpayPaymentId: rzpPaymentId,
+        amountPaise: 50000,
+        eventTitle: 'Concert',
+        razorpayRefundId: 'rfnd_auto123',
+      });
+      expect(res).toMatchObject({ status: 'ok', outcome: 'late_no_capacity', orderId });
+    });
+
+    it('uses dedicated RAZORPAY_PAYMENT_WEBHOOK_SECRET when set and rejects legacy secret signatures', async () => {
+      const dedicatedSecret = 'dedicated_payment_wh_secret';
+      mockConfig.get.mockImplementation((key: string) => {
+        if (key === 'razorpay.keyId') return KEY_ID;
+        if (key === 'razorpay.keySecret') return KEY_SECRET;
+        if (key === 'razorpay.paymentWebhookSecret') return dedicatedSecret;
+        if (key === 'razorpay.webhookSecret') return WEBHOOK_SECRET;
+        return undefined;
+      });
+      mockOrders.handleCapturedPaymentWebhook.mockResolvedValue({ outcome: 'confirmed', orderId });
+
+      // Signed with legacy WEBHOOK_SECRET should fail when dedicated secret is configured
+      await expect(service.handleRazorpayWebhook(capturedBody, signWebhook(capturedBody))).rejects.toThrow(
+        UnauthorizedException,
+      );
+
+      // Signed with dedicatedSecret succeeds
+      const dedicatedSig = createHmac('sha256', dedicatedSecret).update(capturedBody).digest('hex');
+      const res = await service.handleRazorpayWebhook(capturedBody, dedicatedSig);
+      expect(res).toEqual({ status: 'ok', outcome: 'confirmed', orderId });
+    });
+
+    it('falls back to RAZORPAY_WEBHOOK_SECRET when RAZORPAY_PAYMENT_WEBHOOK_SECRET is unset', async () => {
+      mockConfig.get.mockImplementation((key: string) => {
+        if (key === 'razorpay.keyId') return KEY_ID;
+        if (key === 'razorpay.keySecret') return KEY_SECRET;
+        if (key === 'razorpay.paymentWebhookSecret') return undefined;
+        if (key === 'razorpay.webhookSecret') return WEBHOOK_SECRET;
+        return undefined;
+      });
+      mockOrders.handleCapturedPaymentWebhook.mockResolvedValue({ outcome: 'confirmed', orderId });
+
+      const res = await service.handleRazorpayWebhook(capturedBody, signWebhook(capturedBody));
+      expect(res).toEqual({ status: 'ok', outcome: 'confirmed', orderId });
+    });
+
+    it('logs one startup warning without crashing and rejects every call when neither webhook secret is set', async () => {
+      mockConfig.get.mockImplementation((key: string) => {
+        if (key === 'razorpay.keyId') return KEY_ID;
+        if (key === 'razorpay.keySecret') return KEY_SECRET;
+        return undefined;
+      });
+      const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+
+      expect(() => service.onModuleInit()).not.toThrow();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+
+      await expect(service.handleRazorpayWebhook(capturedBody, signWebhook(capturedBody))).rejects.toThrow(
+        UnauthorizedException,
+      );
+      await expect(service.handleRazorpayWebhook(capturedBody, '')).rejects.toThrow(
+        UnauthorizedException,
+      );
+      warnSpy.mockRestore();
+    });
+
+    it('returns 200-ready ok response with no side effects for unrecognized orders', async () => {
+      mockConfig.get.mockImplementation((key: string) => {
+        if (key === 'razorpay.keyId') return KEY_ID;
+        if (key === 'razorpay.keySecret') return KEY_SECRET;
+        if (key === 'razorpay.webhookSecret') return WEBHOOK_SECRET;
+        return undefined;
+      });
+      mockOrders.handleCapturedPaymentWebhook.mockResolvedValue({ outcome: 'not_found' });
+
+      const res = await service.handleRazorpayWebhook(capturedBody, signWebhook(capturedBody));
+      expect(res).toEqual({ status: 'ok', outcome: 'not_found' });
+      expect(mockRazorpayRefund).not.toHaveBeenCalled();
+      expect(mockOrders.recordLatePaymentRefund).not.toHaveBeenCalled();
     });
   });
 });

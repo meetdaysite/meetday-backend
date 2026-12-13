@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import { envSchema } from './env.schema';
 
 export default () => {
@@ -28,6 +29,7 @@ export default () => {
       keyId: env.RAZORPAY_KEY_ID,
       keySecret: env.RAZORPAY_KEY_SECRET,
       webhookSecret: env.RAZORPAY_WEBHOOK_SECRET,
+      paymentWebhookSecret: env.RAZORPAY_PAYMENT_WEBHOOK_SECRET,
       xAccountNumber: env.RAZORPAY_X_ACCOUNT_NUMBER,
       payoutWebhookSecret: env.RAZORPAY_PAYOUT_WEBHOOK_SECRET,
     },
@@ -80,5 +82,16 @@ export default () => {
       .split(',')
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean),
+    ticketing: {
+      accessTokenSecret:
+        env.COMMUNITY_TICKETING_SECRET ??
+        crypto
+          .createHmac('sha256', env.ENCRYPTION_KEY)
+          .update('community-ticketing-token-v1')
+          .digest('hex'),
+      maxQuantityPerOrder: env.TICKETED_MAX_QTY_PER_ORDER,
+      accessTokenTtlSeconds: 7200,
+      gstMode: env.TICKETED_GST_MODE,
+    },
   };
 };

@@ -2,7 +2,10 @@ import { Test } from '@nestjs/testing';
 import {
   BadRequestException,
   ForbiddenException,
+  HttpException,
   NotFoundException,
+  ServiceUnavailableException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { EventsService } from './events.service';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -21,11 +24,13 @@ function makePrisma() {
     event: {
       create: jest.fn(),
       findUnique: jest.fn(),
+      findFirst: jest.fn(),
       update: jest.fn(),
       findMany: jest.fn(),
       count: jest.fn(),
       delete: jest.fn(),
     },
+    communityEventEligibility: { findUnique: jest.fn() },
     eventTicket: { deleteMany: jest.fn(), createMany: jest.fn() },
     eventRefundPolicy: { upsert: jest.fn() },
     eventMedia: { deleteMany: jest.fn(), createMany: jest.fn() },
@@ -85,9 +90,19 @@ const fullDraftEvent = {
 describe('EventsService', () => {
   let service: EventsService;
   let prisma: ReturnType<typeof makePrisma>;
+  let redisMock: any;
 
   beforeEach(async () => {
     prisma = makePrisma();
+    redisMock = {
+      get: jest.fn().mockResolvedValue(null),
+      set: jest.fn().mockResolvedValue(undefined),
+      del: jest.fn().mockResolvedValue(undefined),
+      incr: jest.fn().mockResolvedValue(1),
+      expire: jest.fn().mockResolvedValue(1),
+      ttl: jest.fn().mockResolvedValue(600),
+      exists: jest.fn().mockResolvedValue(false),
+    };
 
     const module = await Test.createTestingModule({
       providers: [
@@ -96,13 +111,16 @@ describe('EventsService', () => {
         { provide: StorageService, useValue: mockStorage },
         { provide: NotificationsService, useValue: mockNotifications },
         { provide: AuditLogService, useValue: mockAuditLog },
-        { provide: RedisService, useValue: { get: jest.fn().mockResolvedValue(null), set: jest.fn(), del: jest.fn() } },
+        { provide: RedisService, useValue: redisMock },
         { provide: RefundsService, useValue: { cancelEventOrders: jest.fn().mockResolvedValue(undefined) } },
       ],
     }).compile();
 
     service = module.get(EventsService);
     jest.clearAllMocks();
+    redisMock.incr.mockResolvedValue(1);
+    redisMock.ttl.mockResolvedValue(600);
+    redisMock.exists.mockResolvedValue(false);
   });
 
   // ── createEvent ───────────────────────────────────────────────────────────
@@ -698,6 +716,176 @@ describe('EventsService', () => {
 
       const result = await service.getPublicEventById(eventId);
       expect(result.reviewSummary.recentReviews[0].photos[0].url).toBe('https://cdn.example.com/img');
+    });
+  });
+
+  describe('verifyCommunityCode() & getTicketedEventTickets()', () => {
+    const slug = 'indie-night';
+    const eligId = 'elig-uuid';
+
+    beforeEach(() => {
+      prisma.event.findFirst.mockResolvedValue({
+        id: eventId,
+        slug,
+        communityEligibilities: [
+          {
+            id: eligId,
+            communityCode: 'K7P9M2XQ',
+            isActive: true,
+            hostProfile: { communityName: 'Mumbai Trekkers', displayName: 'MT' },
+          },
+          {
+            id: 'elig-inactive',
+            communityCode: 'INACTIVE9',
+            isActive: false,
+            hostProfile: { communityName: 'Disabled Comm', displayName: 'DC' },
+          },
+        ],
+        tickets: [
+          {
+            id: 't1',
+            name: 'GA',
+            description: 'General entry',
+            price: '500',
+            isFree: false,
+            totalCapacity: 50,
+            soldCount: 12,
+          },
+          {
+            id: 't2',
+            name: 'VIP',
+            description: null,
+            price: '1200',
+            isFree: false,
+            totalCapacity: 10,
+            soldCount: 10,
+          },
+        ],
+      });
+      prisma.communityEventEligibility.findUnique.mockResolvedValue({
+        id: eligId,
+        eventId,
+        isActive: true,
+        maxTickets: 25,
+        soldCount: 5,
+        hostProfile: { communityName: 'Mumbai Trekkers', displayName: 'MT' },
+      });
+    });
+
+    it('normalizes code and returns signed 2h accessToken and communityName', async () => {
+      const res = await service.verifyCommunityCode(slug, '  k7p9m2xq ', '1.2.3.4');
+      expect(res.accessToken).toEqual(expect.any(String));
+      expect(res.expiresInSeconds).toBe(7200);
+      expect(res.communityName).toBe('Mumbai Trekkers');
+    });
+
+    it('rejects wrong code, inactive eligibility, and unknown slug with generic Invalid code error', async () => {
+      await expect(service.verifyCommunityCode(slug, 'WRONGCODE', '1.2.3.4')).rejects.toThrow(
+        new UnauthorizedException('Invalid code'),
+      );
+      await expect(service.verifyCommunityCode(slug, 'INACTIVE9', '1.2.3.4')).rejects.toThrow(
+        new UnauthorizedException('Invalid code'),
+      );
+      prisma.event.findFirst.mockResolvedValueOnce(null);
+      await expect(service.verifyCommunityCode('no-such-event', 'K7P9M2XQ', '1.2.3.4')).rejects.toThrow(
+        new UnauthorizedException('Invalid code'),
+      );
+    });
+
+    it('enforces per-IP/slug failed-attempt rate limit with 429', async () => {
+      redisMock.get.mockResolvedValueOnce(20);
+      redisMock.ttl.mockResolvedValueOnce(480);
+
+      await expect(service.verifyCommunityCode(slug, 'K7P9M2XQ', '1.2.3.4')).rejects.toThrow(
+        HttpException,
+      );
+    });
+
+    it('fails closed with 503 when Redis is unavailable', async () => {
+      redisMock.exists.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+
+      await expect(service.verifyCommunityCode(slug, 'K7P9M2XQ', '1.2.3.4')).rejects.toThrow(
+        ServiceUnavailableException,
+      );
+    });
+
+    it('returns gated tiers and remaining cap for valid token', async () => {
+      const { accessToken } = await service.verifyCommunityCode(slug, 'K7P9M2XQ', '1.2.3.4');
+      const res = await service.getTicketedEventTickets(slug, accessToken);
+
+      expect(res.communityName).toBe('Mumbai Trekkers');
+      expect(res.remainingCap).toBe(20);
+      expect(res.maxQuantityPerOrder).toBe(10);
+      expect(res.tiers).toEqual([
+        expect.objectContaining({ id: 't1', name: 'GA', price: 500, available: 38, isSoldOut: false }),
+        expect.objectContaining({ id: 't2', name: 'VIP', price: 1200, available: 0, isSoldOut: true }),
+      ]);
+    });
+
+    it('returns remainingCap 0 when community cap is exhausted', async () => {
+      const { accessToken } = await service.verifyCommunityCode(slug, 'K7P9M2XQ', '1.2.3.4');
+      prisma.communityEventEligibility.findUnique.mockResolvedValueOnce({
+        id: eligId,
+        eventId,
+        isActive: true,
+        maxTickets: 10,
+        soldCount: 10,
+        hostProfile: { communityName: 'Mumbai Trekkers', displayName: 'MT' },
+      });
+
+      const res = await service.getTicketedEventTickets(slug, accessToken);
+      expect(res.remainingCap).toBe(0);
+    });
+
+    it('rejects missing/invalid/expired/cross-event tokens and inactive eligibility', async () => {
+      await expect(service.getTicketedEventTickets(slug, undefined)).rejects.toThrow(
+        UnauthorizedException,
+      );
+      await expect(service.getTicketedEventTickets(slug, 'bad.token.sig')).rejects.toThrow(
+        UnauthorizedException,
+      );
+
+      // Expired token
+      const { accessToken } = await service.verifyCommunityCode(slug, 'K7P9M2XQ', '1.2.3.4');
+      const parts = accessToken.split('.');
+      const expiredPayload = Buffer.from(
+        JSON.stringify({ eventId, eligibilityId: eligId, iat: 1, exp: 100 }),
+      ).toString('base64url');
+      // Fake signature -> invalid sig (also test real expired signature)
+      await expect(
+        service.getTicketedEventTickets(slug, `${parts[0]}.${expiredPayload}.${parts[2]}`),
+      ).rejects.toThrow(UnauthorizedException);
+
+      // Signed expired token via date spy
+      const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+      const { accessToken: oldToken } = await service.verifyCommunityCode(slug, 'K7P9M2XQ', '1.2.3.4');
+      nowSpy.mockRestore();
+      await expect(service.getTicketedEventTickets(slug, oldToken)).rejects.toThrow(
+        UnauthorizedException,
+      );
+
+      // Cross-event token
+      prisma.event.findFirst.mockResolvedValueOnce({
+        id: 'other-event-uuid',
+        slug: 'other-slug',
+        tickets: [],
+      });
+      await expect(service.getTicketedEventTickets('other-slug', accessToken)).rejects.toThrow(
+        ForbiddenException,
+      );
+
+      // Inactive eligibility
+      prisma.communityEventEligibility.findUnique.mockResolvedValueOnce({
+        id: eligId,
+        eventId,
+        isActive: false,
+        maxTickets: 25,
+        soldCount: 5,
+        hostProfile: { communityName: 'Mumbai Trekkers', displayName: 'MT' },
+      });
+      await expect(service.getTicketedEventTickets(slug, accessToken)).rejects.toThrow(
+        ForbiddenException,
+      );
     });
   });
 });

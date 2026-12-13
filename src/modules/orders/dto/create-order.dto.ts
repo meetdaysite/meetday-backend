@@ -7,6 +7,8 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Matches,
+  MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -61,4 +63,17 @@ export class CreateOrderDto {
   @IsOptional()
   @IsString()
   couponCode?: string;
+
+  @ApiPropertyOptional({ example: 'Rahul Sharma', description: 'Buyer name (required for Ticketed Events)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  buyerName?: string;
+
+  @ApiPropertyOptional({ example: '+919876543210', description: 'Buyer phone (required for Ticketed Events)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  @Matches(/^\+?[0-9\s\-()]{7,20}$/, { message: 'Enter a valid phone number' })
+  buyerPhone?: string;
 }

@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { ArrayMinSize, IsArray, IsInt, IsString, IsUUID, Min, ValidateNested } from 'class-validator';
+import { ArrayMinSize, IsArray, IsInt, IsOptional, IsString, IsUUID, Min, ValidateNested } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
 class ValidateCouponItemDto {
@@ -18,9 +18,10 @@ export class ValidateCouponDto {
   @IsUUID('4')
   eventId: string;
 
-  @ApiProperty({ example: 'EARLYBIRD20' })
+  @ApiProperty({ example: 'EARLYBIRD20', required: false })
+  @IsOptional()
   @IsString()
-  couponCode: string;
+  couponCode?: string;
 
   @ApiProperty({ type: [ValidateCouponItemDto] })
   @IsArray()

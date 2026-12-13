@@ -91,6 +91,15 @@ import { APPROVED_EVENT_STATUSES, parseTimeOfDay } from '../events/event-time.ut
 const COMMUNITY_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const COMMUNITY_CODE_LENGTH = 8;
 
+export function escapeCsvCell(value: unknown): string {
+  if (value === null || value === undefined) return '""';
+  let str = String(value);
+  if (typeof value === 'string' && /^[\s\u0009\u000D]*[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
 const DEFAULT_RESERVED_EVENT_SLUGS = new Set([
   // Top-level routes in meetday-frontend/src/app
   'api',
@@ -1867,12 +1876,7 @@ export class AdminService {
   }
 
   private escapeCsvCell(value: unknown): string {
-    if (value === null || value === undefined) return '""';
-    let str = String(value);
-    if (typeof value === 'string' && /^[\s\u0009\u000D]*[=+\-@\t\r]/.test(str)) {
-      str = `'${str}`;
-    }
-    return `"${str.replace(/"/g, '""')}"`;
+    return escapeCsvCell(value);
   }
 
   private async assertTicketedOnlyEvent(eventId: string) {
