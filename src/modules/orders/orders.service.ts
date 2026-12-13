@@ -75,6 +75,7 @@ export class OrdersService {
     dto: CreateOrderDto,
     communityAccessToken?: string,
     emailVerified = false,
+    userRoles?: string[],
   ) {
     const buyer = await this.prisma.user.findUnique({
       where: { id: userId },
@@ -109,6 +110,9 @@ export class OrdersService {
     if (event.status !== 'PUBLISHED') throw new BadRequestException('Event is not available for booking');
 
     const isTicketedOnly = event.kind === 'TICKETED_ONLY';
+    if (!isTicketedOnly && userRoles && !userRoles.includes('USER')) {
+      throw new ForbiddenException('You do not have permission to access this resource.');
+    }
     let communityEligibility:
       | {
           id: string;
@@ -502,7 +506,12 @@ export class OrdersService {
     return order;
   }
 
-  async validateCoupon(userId: string, dto: ValidateCouponDto, communityAccessToken?: string) {
+  async validateCoupon(
+    userId: string,
+    dto: ValidateCouponDto,
+    communityAccessToken?: string,
+    userRoles?: string[],
+  ) {
     const now = new Date();
     const event = await this.prisma.event.findUnique({
       where: { id: dto.eventId },
@@ -510,6 +519,9 @@ export class OrdersService {
     });
 
     const isTicketedOnly = event?.kind === 'TICKETED_ONLY';
+    if (!isTicketedOnly && userRoles && !userRoles.includes('USER')) {
+      throw new ForbiddenException('You do not have permission to access this resource.');
+    }
     let communityEligibility:
       | {
           id: string;

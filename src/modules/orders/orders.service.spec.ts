@@ -973,6 +973,67 @@ describe('OrdersService', () => {
         status: 429,
       });
     });
+
+    it('allows any MeetDay role (HOST, SUPER_ADMIN) on TICKETED_ONLY createOrder and validateCoupon while keeping HOST_EVENT restricted to USER', async () => {
+      for (const role of ['HOST', 'SUPER_ADMIN']) {
+        const created = await ticketedService.createOrder(
+          userId,
+          {
+            eventId,
+            items: [{ ticketId, quantity: 1 }],
+            buyerName: 'Admin Buyer',
+            buyerPhone: '9876543210',
+          },
+          'valid-token',
+          true,
+          [role],
+        );
+        expect(created.id).toBe(orderId);
+
+        const quote = await ticketedService.validateCoupon(
+          userId,
+          { eventId, items: [{ ticketId, quantity: 1 }] },
+          'valid-token',
+          [role],
+        );
+        expect(quote.totalAmount).toBe(400);
+      }
+
+      // HOST_EVENT still blocks non-USER callers
+      prisma.event.findUnique.mockResolvedValue({
+        id: eventId,
+        kind: 'HOST_EVENT',
+        status: 'PUBLISHED',
+        eventDate: new Date(Date.now() + 86400_000),
+        endDate: null,
+        platformFeeWaived: false,
+        hostProfile: { id: 'host-uuid', approvalStatus: 'APPROVED', subscriptions: [] },
+      });
+
+      await expect(
+        ticketedService.createOrder(
+          userId,
+          {
+            eventId,
+            items: [{ ticketId, quantity: 1 }],
+            buyerName: 'Host Buyer',
+            buyerPhone: '9876543210',
+          },
+          undefined,
+          true,
+          ['HOST'],
+        ),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        ticketedService.validateCoupon(
+          userId,
+          { eventId, couponCode: 'TEST', items: [{ ticketId, quantity: 1 }] },
+          undefined,
+          ['SUPER_ADMIN'],
+        ),
+      ).rejects.toThrow(ForbiddenException);
+    });
   });
 
   describe('Slice 3: OrderMailProcessor & CSV Escaping', () => {

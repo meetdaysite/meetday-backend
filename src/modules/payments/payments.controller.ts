@@ -37,7 +37,6 @@ export class PaymentsController {
   @Post('initiate')
   @ApiBearerAuth('firebase-token')
   @UseGuards(RolesGuard)
-  @Roles('USER')
   @Throttle({ default: { ttl: 60_000, limit: 10 } })
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({
@@ -49,14 +48,17 @@ export class PaymentsController {
   @ApiBadRequestResponse({ description: 'Order is not in PENDING_PAYMENT status, or amount below minimum (100 paise).' })
   @ApiForbiddenResponse({ description: 'Order belongs to a different user.' })
   @ApiNotFoundResponse({ description: 'Internal order not found.' })
-  initiatePayment(@GetUser('id') userId: string, @Body() dto: InitiatePaymentDto) {
-    return this.paymentsService.initiatePayment(userId, dto);
+  initiatePayment(
+    @GetUser('id') userId: string,
+    @Body() dto: InitiatePaymentDto,
+    @GetUser('roles') userRoles?: string[],
+  ) {
+    return this.paymentsService.initiatePayment(userId, dto, userRoles);
   }
 
   @Post('verify')
   @ApiBearerAuth('firebase-token')
   @UseGuards(RolesGuard)
-  @Roles('USER')
   @Throttle({ default: { ttl: 60_000, limit: 10 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -69,8 +71,12 @@ export class PaymentsController {
   @ApiBadRequestResponse({ description: 'razorpayOrderId mismatch or order not in PENDING_PAYMENT status.' })
   @ApiForbiddenResponse({ description: 'Order belongs to a different user.' })
   @ApiNotFoundResponse({ description: 'Order not found.' })
-  verifyPayment(@GetUser('id') userId: string, @Body() dto: VerifyPaymentDto) {
-    return this.paymentsService.verifyPayment(userId, dto);
+  verifyPayment(
+    @GetUser('id') userId: string,
+    @Body() dto: VerifyPaymentDto,
+    @GetUser('roles') userRoles?: string[],
+  ) {
+    return this.paymentsService.verifyPayment(userId, dto, userRoles);
   }
 
   @Post('webhook')

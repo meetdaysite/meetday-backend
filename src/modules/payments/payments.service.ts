@@ -54,13 +54,23 @@ export class PaymentsService implements OnModuleInit {
     return legacy || undefined;
   }
 
-  async initiatePayment(userId: string, dto: InitiatePaymentDto) {
+  async initiatePayment(userId: string, dto: InitiatePaymentDto, userRoles?: string[]) {
     const order = await this.prisma.order.findUnique({
       where: { id: dto.orderId },
-      select: { id: true, userId: true, status: true, totalAmount: true, razorpayOrderId: true },
+      select: {
+        id: true,
+        userId: true,
+        status: true,
+        totalAmount: true,
+        razorpayOrderId: true,
+        event: { select: { kind: true } },
+      },
     });
 
     if (!order) throw new NotFoundException('Order not found');
+    if (order.event?.kind && order.event.kind !== 'TICKETED_ONLY' && userRoles && !userRoles.includes('USER')) {
+      throw new ForbiddenException('You do not have permission to access this resource.');
+    }
     if (order.userId !== userId) throw new ForbiddenException('You do not own this order');
     if (order.status !== 'PENDING_PAYMENT')
       throw new BadRequestException(`Order is already ${order.status.toLowerCase().replace('_', ' ')}`);
@@ -101,7 +111,7 @@ export class PaymentsService implements OnModuleInit {
     return { razorpayOrderId: razorpayOrder.id, amount: amountInPaise, currency: 'INR', keyId: this.keyId };
   }
 
-  async verifyPayment(userId: string, dto: VerifyPaymentDto) {
+  async verifyPayment(userId: string, dto: VerifyPaymentDto, userRoles?: string[]) {
     const expectedSignature = createHmac('sha256', this.keySecret)
       .update(`${dto.razorpayOrderId}|${dto.razorpayPaymentId}`)
       .digest('hex');
@@ -119,10 +129,14 @@ export class PaymentsService implements OnModuleInit {
         razorpayOrderId: true,
         status: true,
         razorpayPaymentId: true,
+        event: { select: { kind: true } },
       },
     });
 
     if (!order) throw new NotFoundException('Order not found');
+    if (order.event?.kind && order.event.kind !== 'TICKETED_ONLY' && userRoles && !userRoles.includes('USER')) {
+      throw new ForbiddenException('You do not have permission to access this resource.');
+    }
     if (order.userId !== userId) throw new ForbiddenException('You do not own this order');
     if (order.razorpayOrderId !== dto.razorpayOrderId)
       throw new BadRequestException('Razorpay order ID does not match this order');

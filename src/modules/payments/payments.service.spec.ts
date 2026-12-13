@@ -369,4 +369,83 @@ describe('PaymentsService', () => {
       expect(mockOrders.recordLatePaymentRefund).not.toHaveBeenCalled();
     });
   });
+
+  describe('Role scope: TICKETED_ONLY vs HOST_EVENT', () => {
+    it('allows non-USER roles on TICKETED_ONLY orders in initiatePayment and verifyPayment', async () => {
+      prisma.order.findUnique.mockResolvedValue({
+        id: orderId,
+        userId,
+        status: 'PENDING_PAYMENT',
+        totalAmount: '500',
+        razorpayOrderId: rzpOrderId,
+        event: { kind: 'TICKETED_ONLY' },
+      });
+
+      const initRes = await service.initiatePayment(userId, { orderId }, ['SUPER_ADMIN']);
+      expect(initRes.razorpayOrderId).toBe(rzpOrderId);
+
+      prisma.order.findUnique.mockResolvedValue({
+        id: orderId,
+        userId,
+        razorpayOrderId: rzpOrderId,
+        status: 'PENDING_PAYMENT',
+        razorpayPaymentId: null,
+        event: { kind: 'TICKETED_ONLY' },
+      });
+      mockOrders.confirmOrder.mockResolvedValue({ message: 'Order confirmed' });
+
+      const verifyRes = await service.verifyPayment(
+        userId,
+        {
+          razorpayOrderId: rzpOrderId,
+          razorpayPaymentId: rzpPaymentId,
+          razorpaySignature: makeRzpSignature(rzpOrderId, rzpPaymentId),
+          internalOrderId: orderId,
+        },
+        ['HOST'],
+      );
+      expect(verifyRes).toEqual({ message: 'Order confirmed' });
+    });
+
+    it('rejects non-USER roles on HOST_EVENT orders in initiatePayment and verifyPayment while allowing USER', async () => {
+      prisma.order.findUnique.mockResolvedValue({
+        id: orderId,
+        userId,
+        status: 'PENDING_PAYMENT',
+        totalAmount: '500',
+        razorpayOrderId: rzpOrderId,
+        event: { kind: 'HOST_EVENT' },
+      });
+
+      await expect(service.initiatePayment(userId, { orderId }, ['HOST'])).rejects.toThrow(
+        ForbiddenException,
+      );
+
+      prisma.order.findUnique.mockResolvedValue({
+        id: orderId,
+        userId,
+        razorpayOrderId: rzpOrderId,
+        status: 'PENDING_PAYMENT',
+        razorpayPaymentId: null,
+        event: { kind: 'HOST_EVENT' },
+      });
+
+      await expect(
+        service.verifyPayment(
+          userId,
+          {
+            razorpayOrderId: rzpOrderId,
+            razorpayPaymentId: rzpPaymentId,
+            razorpaySignature: makeRzpSignature(rzpOrderId, rzpPaymentId),
+            internalOrderId: orderId,
+          },
+          ['SUPER_ADMIN'],
+        ),
+      ).rejects.toThrow(ForbiddenException);
+
+      // Standard USER role succeeds for HOST_EVENT
+      const initOk = await service.initiatePayment(userId, { orderId }, ['USER']);
+      expect(initOk.razorpayOrderId).toBe(rzpOrderId);
+    });
+  });
 });

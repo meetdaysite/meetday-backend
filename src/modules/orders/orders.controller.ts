@@ -96,7 +96,6 @@ const ERROR_404_ORDER = { statusCode: 404, message: 'Order not found', error: 'N
 @ApiTags('Orders')
 @ApiBearerAuth('firebase-token')
 @UseGuards(RolesGuard)
-@Roles('USER')
 @Controller('orders')
 export class OrdersController {
   constructor(private readonly ordersService: OrdersService) {}
@@ -253,8 +252,9 @@ Rate-limited to **10 requests per minute** per user.
     @Body() dto: CreateOrderDto,
     @Headers('x-community-access') communityAccessToken?: string,
     @GetUser('emailVerified') emailVerified?: boolean,
+    @GetUser('roles') userRoles?: string[],
   ) {
-    return this.ordersService.createOrder(userId, dto, communityAccessToken, emailVerified === true);
+    return this.ordersService.createOrder(userId, dto, communityAccessToken, emailVerified === true, userRoles);
   }
 
   // ── POST /orders/validate-coupon ────────────────────────────────────────────
@@ -341,13 +341,15 @@ This endpoint performs all the same coupon checks as \`POST /orders\` (active, t
     @GetUser('id') userId: string,
     @Body() dto: ValidateCouponDto,
     @Headers('x-community-access') communityAccessToken?: string,
+    @GetUser('roles') userRoles?: string[],
   ) {
-    return this.ordersService.validateCoupon(userId, dto, communityAccessToken);
+    return this.ordersService.validateCoupon(userId, dto, communityAccessToken, userRoles);
   }
 
   // ── POST /orders/:id/mock-confirm ───────────────────────────────────────────
 
   @Post(':id/mock-confirm')
+  @Roles('USER')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: '[DEV ONLY] Confirm an order without payment',
@@ -640,6 +642,7 @@ Use this endpoint when **all tickets in the order are free** (\`isFree: true\`).
   // ── GET /orders/:id/invoice ─────────────────────────────────────────────────
 
   @Get(':id/invoice')
+  @Roles('USER')
   @ApiOperation({
     summary: 'Get tax invoice PDF download URL',
     description:
@@ -674,6 +677,7 @@ Use this endpoint when **all tickets in the order are free** (\`isFree: true\`).
   // ── POST /orders/:id/cancel-tickets ─────────────────────────────────────────
 
   @Post(':id/cancel-tickets')
+  @Roles('USER')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Cancel specific tickets on a confirmed order',
@@ -746,6 +750,7 @@ Use this endpoint when **all tickets in the order are free** (\`isFree: true\`).
   // ── POST /orders/:id/cancel ──────────────────────────────────────────────────
 
   @Post(':id/cancel')
+  @Roles('USER')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Cancel all remaining tickets on a confirmed order',
