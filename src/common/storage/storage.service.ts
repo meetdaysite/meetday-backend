@@ -7,6 +7,7 @@ import {
 import { randomUUID } from 'crypto';
 import { ConfigService } from '@nestjs/config';
 import { Storage, Bucket } from '@google-cloud/storage';
+import { EventKind } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
 import { RequestUploadUrlDto, UploadContext } from './dto/request-upload-url.dto';
@@ -78,6 +79,7 @@ const COMMUNITY_ADMIN_ROLES = ['SUPER_ADMIN', 'CITY_ADMIN'];
 // Roles allowed to upload sponsorship media/documents on behalf of the "Meetday Official" host,
 // mirroring the roles that can create/review sponsorship proposals from the admin panel.
 const SPONSORSHIP_ADMIN_ROLES = ['SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR'];
+const TICKETED_EVENT_ADMIN_ROLES = ['SUPER_ADMIN', 'CITY_ADMIN'];
 // Identifies the system host profile admins create sponsorship proposals under, bypassing KYC.
 const OFFICIAL_HOST_EMAIL = 'official@meetday.app';
 
@@ -245,19 +247,33 @@ export class StorageService {
         if (!dto.mediaType) throw new BadRequestException('mediaType is required for EVENT_MEDIA');
 
         if (dto.resourceId) {
-          // Uploading to an existing event — verify ownership
+          // Uploading to an existing event — verify ownership (or admin for TICKETED_ONLY events)
           const event = await this.prisma.event.findUnique({
             where: { id: dto.resourceId },
-            include: { hostProfile: { select: { userId: true } } },
+            select: {
+              kind: true,
+              hostProfile: { select: { userId: true } },
+            },
           });
           if (!event) throw new NotFoundException('Event not found');
-          if (event.hostProfile.userId !== userId) throw new ForbiddenException('You do not own this event');
+          if (event.kind === EventKind.TICKETED_ONLY) {
+            if (!TICKETED_EVENT_ADMIN_ROLES.includes(roleName ?? '')) {
+              throw new ForbiddenException('Only admins can upload media for Ticketed Events');
+            }
+          } else if (event.hostProfile?.userId !== userId) {
+            throw new ForbiddenException('You do not own this event');
+          }
           key = `events/${dto.resourceId}/${dto.mediaType.toLowerCase()}/${randomUUID()}.${ext}`;
         } else {
-          // Pre-creation upload — scope to host profile so event ID is not required yet
+          // Pre-creation upload — scope to host profile for host events, or admin ticketed prefix for admins
           const hostProfile = await this.prisma.hostProfile.findUnique({ where: { userId } });
-          if (!hostProfile) throw new NotFoundException('Host profile not found');
-          key = `hosts/${hostProfile.id}/event-media/${dto.mediaType.toLowerCase()}/${randomUUID()}.${ext}`;
+          if (hostProfile) {
+            key = `hosts/${hostProfile.id}/event-media/${dto.mediaType.toLowerCase()}/${randomUUID()}.${ext}`;
+          } else if (TICKETED_EVENT_ADMIN_ROLES.includes(roleName ?? '')) {
+            key = `events/ticketed-pre/${dto.mediaType.toLowerCase()}/${randomUUID()}.${ext}`;
+          } else {
+            throw new NotFoundException('Host profile not found');
+          }
         }
         break;
       }

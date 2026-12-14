@@ -41,15 +41,58 @@ export interface TicketedEmailData {
   orderId: string;
   bookingId: string;
   buyerEmail: string | null;
+  buyerName: string;
+  communityName: string | null;
   eventTitle: string;
   eventDate: string;
   startTime: string;
   endTime: string;
   venueName: string;
   city: string;
+  subtotal: number;
+  discountAmount: number;
+  couponCode: string | null;
+  taxAmount: number;
   totalAmount: number;
+  razorpayPaymentId: string | null;
+  confirmedAt: string;
   tierSummary: Array<{ name: string; quantity: number; unitPrice: number }>;
   attendees: TicketedEmailAttendee[];
+}
+
+export interface CommunitySaleEmailData {
+  orderId: string;
+  bookingId: string;
+  organizerEmail: string;
+  organizerFirstName?: string;
+  communityName: string;
+  eventTitle: string;
+  eventDate: string;
+  startTime: string;
+  endTime: string;
+  venueName: string;
+  city: string;
+  buyerName: string;
+  totalTicketsOrdered: number;
+  tierBreakdown: Array<{ name: string; quantity: number }>;
+  couponCode: string | null;
+  communityAllocation: {
+    maxTickets: number | null;
+    soldCount: number;
+    remaining: number | null;
+    tierCaps?: Array<{
+      ticketName: string;
+      maxTickets: number | null;
+      soldCount: number;
+      remaining: number | null;
+    }>;
+  };
+  eventTierRemaining: Array<{
+    name: string;
+    totalCapacity: number;
+    soldCount: number;
+    remaining: number;
+  }>;
 }
 
 export async function generateTicketQrDataUrl(ticketCode: string): Promise<string> {
@@ -280,8 +323,19 @@ export class TicketPdfService {
       select: {
         id: true,
         bookingId: true,
+        subtotal: true,
+        discountAmount: true,
+        taxAmount: true,
         totalAmount: true,
-        user: { select: { email: true } },
+        razorpayPaymentId: true,
+        confirmedAt: true,
+        user: { select: { email: true, firstName: true, lastName: true } },
+        coupon: { select: { code: true } },
+        communityEligibility: {
+          select: {
+            hostProfile: { select: { communityName: true, displayName: true } },
+          },
+        },
         event: {
           select: {
             title: true,
@@ -326,24 +380,184 @@ export class TicketPdfService {
           year: 'numeric',
         })
       : '';
+    const confirmedAt = order.confirmedAt
+      ? new Date(order.confirmedAt).toLocaleString('en-IN', {
+          day: 'numeric',
+          month: 'short',
+          year: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+          timeZone: 'Asia/Kolkata',
+        })
+      : '';
+    const buyerName =
+      attendees[0]?.fullName ||
+      [order.user.firstName, order.user.lastName].filter(Boolean).join(' ').trim() ||
+      'Meetday Guest';
+    const communityName =
+      order.communityEligibility?.hostProfile.communityName ??
+      order.communityEligibility?.hostProfile.displayName ??
+      null;
 
     return {
       orderId: order.id,
       bookingId: order.bookingId,
       buyerEmail: order.user.email ?? null,
+      buyerName,
+      communityName,
       eventTitle: order.event.title,
       eventDate,
       startTime: order.event.startTime ?? '',
       endTime: order.event.endTime ?? '',
       venueName: order.event.venueName ?? '',
       city: order.event.city ?? '',
+      subtotal: Number(order.subtotal ?? order.totalAmount),
+      discountAmount: Number(order.discountAmount ?? 0),
+      couponCode: order.coupon?.code ?? null,
+      taxAmount: Number(order.taxAmount ?? 0),
       totalAmount: Number(order.totalAmount),
+      razorpayPaymentId: order.razorpayPaymentId ?? null,
+      confirmedAt,
       tierSummary: order.items.map((item) => ({
         name: item.ticket.name,
         quantity: item.quantity,
         unitPrice: Number(item.unitPrice),
       })),
       attendees,
+    };
+  }
+
+  async loadCommunitySaleEmailData(orderId: string): Promise<CommunitySaleEmailData | null> {
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      select: {
+        id: true,
+        bookingId: true,
+        coupon: { select: { code: true } },
+        user: { select: { firstName: true, lastName: true } },
+        communityEligibility: {
+          select: {
+            maxTickets: true,
+            soldCount: true,
+            ticketCaps: {
+              select: {
+                ticketId: true,
+                maxTickets: true,
+                soldCount: true,
+              },
+            },
+            hostProfile: {
+              select: {
+                communityName: true,
+                displayName: true,
+                user: { select: { email: true, firstName: true } },
+              },
+            },
+          },
+        },
+        event: {
+          select: {
+            title: true,
+            eventDate: true,
+            startTime: true,
+            endTime: true,
+            venueName: true,
+            city: true,
+            tickets: {
+              select: { id: true, name: true, totalCapacity: true, soldCount: true },
+              orderBy: { createdAt: 'asc' },
+            },
+          },
+        },
+        items: {
+          select: {
+            quantity: true,
+            ticket: { select: { name: true } },
+            attendees: {
+              where: { cancelledAt: null },
+              take: 1,
+              orderBy: { isLead: 'desc' },
+              select: { fullName: true },
+            },
+          },
+        },
+      },
+    });
+
+    const organizerEmail = order?.communityEligibility?.hostProfile?.user?.email?.trim();
+    if (!order || !order.communityEligibility || !organizerEmail) {
+      return null;
+    }
+
+    const hp = order.communityEligibility.hostProfile;
+    const communityName = hp.communityName ?? hp.displayName ?? 'Community';
+    const buyerName =
+      order.items.find((i) => i.attendees[0]?.fullName)?.attendees[0]?.fullName?.trim() ||
+      [order.user.firstName, order.user.lastName].filter(Boolean).join(' ').trim() ||
+      'Ticket Buyer';
+    const totalTicketsOrdered = order.items.reduce((sum, item) => sum + item.quantity, 0);
+    const tierBreakdown = order.items.map((item) => ({
+      name: item.ticket.name,
+      quantity: item.quantity,
+    }));
+
+    const maxTickets = order.communityEligibility.maxTickets;
+    const soldCount = order.communityEligibility.soldCount;
+    const remaining =
+      maxTickets !== null ? Math.max(0, maxTickets - soldCount) : null;
+
+    const eventDate = order.event.eventDate
+      ? new Date(order.event.eventDate).toLocaleDateString('en-IN', {
+          weekday: 'short',
+          day: 'numeric',
+          month: 'long',
+          year: 'numeric',
+        })
+      : '';
+
+    const capByTicketId = new Map(
+      (order.communityEligibility.ticketCaps ?? []).map((cap) => [cap.ticketId, cap]),
+    );
+    const tierCaps = order.event.tickets.map((t) => {
+      const cap = capByTicketId.get(t.id);
+      const capMax = cap?.maxTickets ?? null;
+      const capSold = cap?.soldCount ?? 0;
+      return {
+        ticketName: t.name,
+        maxTickets: capMax,
+        soldCount: capSold,
+        remaining: capMax !== null ? Math.max(0, capMax - capSold) : null,
+      };
+    });
+
+    return {
+      orderId: order.id,
+      bookingId: order.bookingId,
+      organizerEmail,
+      organizerFirstName: hp.user.firstName ?? undefined,
+      communityName,
+      eventTitle: order.event.title,
+      eventDate,
+      startTime: order.event.startTime ?? '',
+      endTime: order.event.endTime ?? '',
+      venueName: order.event.venueName ?? '',
+      city: order.event.city ?? '',
+      buyerName,
+      totalTicketsOrdered,
+      tierBreakdown,
+      couponCode: order.coupon?.code ?? null,
+      communityAllocation: {
+        maxTickets,
+        soldCount,
+        remaining,
+        tierCaps,
+      },
+      eventTierRemaining: order.event.tickets.map((t) => ({
+        name: t.name,
+        totalCapacity: t.totalCapacity,
+        soldCount: t.soldCount,
+        remaining: Math.max(0, t.totalCapacity - t.soldCount),
+      })),
     };
   }
 }

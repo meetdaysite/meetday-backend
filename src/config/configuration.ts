@@ -92,6 +92,7 @@ export default () => {
       maxQuantityPerOrder: env.TICKETED_MAX_QTY_PER_ORDER,
       accessTokenTtlSeconds: 7200,
       gstMode: env.TICKETED_GST_MODE,
+      holdMinutes: env.TICKETED_HOLD_MINUTES,
     },
   };
 };

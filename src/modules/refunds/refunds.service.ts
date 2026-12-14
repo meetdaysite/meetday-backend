@@ -206,6 +206,25 @@ export class RefundsService {
             WHERE id = ${order.communityEligibilityId}
           `;
         }
+
+        const cancelledByTicket = new Map<string, number>();
+        for (const reqItem of items) {
+          const ticketId = orderItemMap.get(reqItem.orderItemId)?.ticket.id;
+          if (ticketId && reqItem.quantity > 0) {
+            cancelledByTicket.set(ticketId, (cancelledByTicket.get(ticketId) ?? 0) + reqItem.quantity);
+          }
+        }
+        for (const [ticketId, qty] of [...cancelledByTicket.entries()].sort(([a], [b]) =>
+          a.localeCompare(b),
+        )) {
+          await tx.$executeRaw`
+            UPDATE community_event_ticket_caps
+            SET "soldCount" = GREATEST("soldCount" - ${qty}, 0),
+                "updatedAt" = NOW()
+            WHERE "eligibilityId" = ${order.communityEligibilityId}
+              AND "ticketId" = ${ticketId}
+          `;
+        }
       }
 
       // Roll back coupon usage only on a full cancellation

@@ -887,5 +887,85 @@ describe('EventsService', () => {
         ForbiddenException,
       );
     });
+
+    it('returns presigned posterUrl on getTicketedEventBySlug and null when absent or signing fails', async () => {
+      prisma.event.findFirst.mockResolvedValueOnce({
+        id: eventId,
+        slug,
+        title: 'Indie Night',
+        description: null,
+        eventDate: new Date(),
+        endDate: null,
+        startTime: '6:00 PM',
+        endTime: '10:00 PM',
+        venueName: 'Club',
+        fullAddress: null,
+        city: 'Bengaluru',
+        latitude: null,
+        longitude: null,
+        status: 'PUBLISHED',
+        media: [{ url: 'events/e1/cover/poster.png' }],
+      });
+      mockStorage.getPresignedDownloadUrl.mockResolvedValueOnce('https://cdn.example.com/poster-signed.png');
+
+      const withPoster = await service.getTicketedEventBySlug(slug);
+      expect(withPoster.posterUrl).toBe('https://cdn.example.com/poster-signed.png');
+      expect((withPoster as any).media).toBeUndefined();
+
+      prisma.event.findFirst.mockResolvedValueOnce({
+        id: eventId,
+        slug,
+        title: 'Indie Night',
+        description: null,
+        eventDate: new Date(),
+        endDate: null,
+        startTime: '6:00 PM',
+        endTime: '10:00 PM',
+        venueName: 'Club',
+        fullAddress: null,
+        city: 'Bengaluru',
+        latitude: null,
+        longitude: null,
+        status: 'PUBLISHED',
+        media: [],
+      });
+
+      const withoutPoster = await service.getTicketedEventBySlug(slug);
+      expect(withoutPoster.posterUrl).toBeNull();
+    });
+
+    it('clamps tier availability by per-tier community cap and marks 0-cap tier as sold out', async () => {
+      const { accessToken } = await service.verifyCommunityCode(slug, 'K7P9M2XQ', '1.2.3.4');
+      prisma.communityEventEligibility.findUnique.mockResolvedValueOnce({
+        id: eligId,
+        eventId,
+        isActive: true,
+        maxTickets: null,
+        soldCount: 4,
+        ticketCaps: [
+          { ticketId: 't1', maxTickets: 10, soldCount: 4 }, // 6 remaining for community (< 38 global)
+          { ticketId: 't2', maxTickets: 0, soldCount: 0 }, // 0 blocked for community
+        ],
+        hostProfile: { communityName: 'Mumbai Trekkers', displayName: 'MT' },
+      });
+
+      const res = await service.getTicketedEventTickets(slug, accessToken);
+      expect(res.tiers).toEqual([
+        expect.objectContaining({
+          id: 't1',
+          available: 6,
+          isSoldOut: false,
+          communityCap: 10,
+          communityRemainingCap: 6,
+        }),
+        expect.objectContaining({
+          id: 't2',
+          available: 0,
+          isSoldOut: true,
+          communityCap: 0,
+          communityRemainingCap: 0,
+        }),
+      ]);
+    });
   });
 });

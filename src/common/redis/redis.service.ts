@@ -1,5 +1,6 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { randomUUID } from 'crypto';
 import { Redis } from 'ioredis';
 import { withRetry } from '../utils/retry';
 
@@ -76,5 +77,40 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
 
   async ttl(key: string): Promise<number> {
     return this.client.ttl(key);
+  }
+
+  /**
+   * Acquires a short-lived NX lock in Redis. Distinguishes lock contention ('busy')
+   * from Redis unavailability ('unavailable') so background workers can handle fallbacks safely.
+   */
+  async tryAcquireLock(
+    key: string,
+    ttlMs: number,
+  ): Promise<{ status: 'acquired'; token: string } | { status: 'busy' } | { status: 'unavailable' }> {
+    try {
+      const token = randomUUID();
+      const res = await this.client.set(key, token, 'PX', Math.max(100, ttlMs), 'NX');
+      return res === 'OK' ? { status: 'acquired', token } : { status: 'busy' };
+    } catch {
+      return { status: 'unavailable' };
+    }
+  }
+
+  async acquireLock(key: string, ttlMs: number): Promise<string | null> {
+    const res = await this.tryAcquireLock(key, ttlMs);
+    return res.status === 'acquired' ? res.token : null;
+  }
+
+  async releaseLock(key: string, token: string): Promise<void> {
+    try {
+      await this.client.eval(
+        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+        1,
+        key,
+        token,
+      );
+    } catch {
+      // Lock will expire automatically via TTL
+    }
   }
 }

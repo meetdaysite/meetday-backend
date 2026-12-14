@@ -251,10 +251,18 @@ Rate-limited to **10 requests per minute** per user.
     @GetUser('id') userId: string,
     @Body() dto: CreateOrderDto,
     @Headers('x-community-access') communityAccessToken?: string,
+    @Headers('idempotency-key') idempotencyKey?: string,
     @GetUser('emailVerified') emailVerified?: boolean,
     @GetUser('roles') userRoles?: string[],
   ) {
-    return this.ordersService.createOrder(userId, dto, communityAccessToken, emailVerified === true, userRoles);
+    return this.ordersService.createOrder(
+      userId,
+      dto,
+      communityAccessToken,
+      emailVerified === true,
+      userRoles,
+      idempotencyKey,
+    );
   }
 
   // ── POST /orders/validate-coupon ────────────────────────────────────────────

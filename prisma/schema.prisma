@@ -1361,8 +1361,9 @@ model EventTicket {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  event      Event       @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  event      Event                     @relation(fields: [eventId], references: [id], onDelete: Cascade)
   orderItems OrderItem[]
+  communityTicketCaps CommunityEventTicketCap[]
 
   @@index([eventId])
   @@map("event_tickets")
@@ -2005,9 +2006,10 @@ model Order {
   cancelledAt        DateTime?
   cancellationReason String?
 
-  ticketPdfKey      String?   // GCS object key of the generated ticket PDF; null until first generated
-  invoicePdfKey     String?   // GCS object key of the generated tax-invoice PDF; null until first generated
-  ticketEmailSentAt DateTime? // Timestamp confirmation QR email was sent (idempotency guard)
+  ticketPdfKey         String?   // GCS object key of the generated ticket PDF; null until first generated
+  invoicePdfKey        String?   // GCS object key of the generated tax-invoice PDF; null until first generated
+  ticketEmailSentAt    DateTime? // Timestamp confirmation QR email was sent (idempotency guard)
+  communityEmailSentAt DateTime? // Timestamp community organizer summary email was sent (idempotency guard)
 
   user                 User                       @relation(fields: [userId], references: [id])
   event                Event                      @relation(fields: [eventId], references: [id])
@@ -2025,6 +2027,7 @@ model Order {
   @@index([userId])
   @@index([eventId])
   @@index([status])
+  @@index([status, createdAt])
   @@index([couponId])
   @@index([communityEligibilityId])
   @@map("orders")
@@ -2044,14 +2047,33 @@ model CommunityEventEligibility {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  event       Event       @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  hostProfile HostProfile @relation(fields: [hostProfileId], references: [id], onDelete: Cascade)
+  event       Event                    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  hostProfile HostProfile              @relation(fields: [hostProfileId], references: [id], onDelete: Cascade)
   orders      Order[]
+  ticketCaps  CommunityEventTicketCap[]
 
   @@unique([eventId, hostProfileId])
   @@unique([eventId, communityCode])
   @@index([eventId])
   @@map("community_event_eligibilities")
+}
+
+model CommunityEventTicketCap {
+  id            String @id @default(uuid())
+  eligibilityId String
+  ticketId      String
+  maxTickets    Int? // nullable = unpartitioned; 0 = tier restricted for this community; >=1 = hard tier cap
+  soldCount     Int    @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  eligibility CommunityEventEligibility @relation(fields: [eligibilityId], references: [id], onDelete: Cascade)
+  ticket      EventTicket               @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@unique([eligibilityId, ticketId])
+  @@index([ticketId])
+  @@map("community_event_ticket_caps")
 }
 
 // For a TICKETED_ONLY event, a coupon is usable only by linked communities;

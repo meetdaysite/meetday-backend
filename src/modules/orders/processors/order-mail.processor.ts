@@ -91,7 +91,16 @@ export class OrderMailProcessor {
             venueName: ticketedData.venueName,
             city: ticketedData.city,
             bookingId: ticketedData.bookingId,
+            buyerName: ticketedData.buyerName,
+            buyerEmail: ticketedData.buyerEmail,
+            communityName: ticketedData.communityName,
+            subtotal: ticketedData.subtotal,
+            discountAmount: ticketedData.discountAmount,
+            couponCode: ticketedData.couponCode,
+            taxAmount: ticketedData.taxAmount,
             totalAmount: ticketedData.totalAmount,
+            razorpayPaymentId: ticketedData.razorpayPaymentId,
+            confirmedAt: ticketedData.confirmedAt,
             tierSummary: ticketedData.tierSummary,
             tickets: ticketedData.attendees.map((a) => ({
               fullName: a.fullName,
@@ -152,6 +161,84 @@ export class OrderMailProcessor {
       }
     } catch (error) {
       this.logger.error(`Failed to process ticket-confirmation mail job: ${(error as Error).message}`);
+    }
+  }
+
+  @Process('community-ticket-sale')
+  async handleCommunityTicketSale(job: Job<{ orderId: string }>) {
+    const { orderId } = job.data;
+
+    const orderMeta = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      select: {
+        id: true,
+        status: true,
+        communityEligibilityId: true,
+        communityEmailSentAt: true,
+        event: { select: { kind: true } },
+      },
+    });
+
+    if (
+      !orderMeta ||
+      orderMeta.event.kind !== 'TICKETED_ONLY' ||
+      !orderMeta.communityEligibilityId ||
+      (orderMeta.status !== 'CONFIRMED' && orderMeta.status !== 'PARTIALLY_REFUNDED')
+    ) {
+      return;
+    }
+
+    const claimed = await this.prisma.order.updateMany({
+      where: { id: orderId, communityEmailSentAt: null },
+      data: { communityEmailSentAt: new Date() },
+    });
+    if (claimed.count === 0) {
+      this.logger.log(`Community ticket sale email already sent for order ${orderId} — skipping`);
+      return;
+    }
+
+    try {
+      const saleData = await this.ticketPdfService.loadCommunitySaleEmailData(orderId);
+      if (!saleData) {
+        this.logger.warn(`No community organizer email found for order ${orderId} — skipping`);
+        return;
+      }
+
+      await this.mailService.sendCommunityTicketSaleNotification({
+        to: saleData.organizerEmail,
+        content: {
+          communityName: saleData.communityName,
+          organizerFirstName: saleData.organizerFirstName,
+          eventTitle: saleData.eventTitle,
+          eventDate: saleData.eventDate,
+          startTime: saleData.startTime,
+          endTime: saleData.endTime,
+          venueName: saleData.venueName,
+          city: saleData.city,
+          bookingId: saleData.bookingId,
+          buyerName: saleData.buyerName,
+          totalTicketsOrdered: saleData.totalTicketsOrdered,
+          tierBreakdown: saleData.tierBreakdown,
+          couponCode: saleData.couponCode,
+          communityAllocation: {
+            maxTickets: saleData.communityAllocation.maxTickets,
+            soldCount: saleData.communityAllocation.soldCount,
+            remaining: saleData.communityAllocation.remaining,
+            ...(saleData.communityAllocation.tierCaps !== undefined
+              ? { tierCaps: saleData.communityAllocation.tierCaps }
+              : {}),
+          },
+          eventTierRemaining: saleData.eventTierRemaining,
+        },
+      });
+    } catch (error) {
+      await this.prisma.order
+        .update({ where: { id: orderId }, data: { communityEmailSentAt: null } })
+        .catch(() => undefined);
+      this.logger.error(
+        `Failed to process community-ticket-sale mail job for order ${orderId}: ${(error as Error).message}`,
+      );
+      throw error;
     }
   }
 }

@@ -63,7 +63,11 @@ function makePrisma() {
     meetdayChatMessage: { findMany: jest.fn(), create: jest.fn(), count: jest.fn() },
     coupon: { findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), findMany: jest.fn(), count: jest.fn() },
     category: { findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), findMany: jest.fn() },
-    event: { findUnique: jest.fn(), findMany: jest.fn(), count: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
+    event: { findUnique: jest.fn(), findMany: jest.fn(), count: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
+    eventTicket: { findMany: jest.fn(), create: jest.fn(), update: jest.fn(), deleteMany: jest.fn() },
+    eventMedia: { deleteMany: jest.fn(), create: jest.fn() },
+    communityEventEligibility: { findMany: jest.fn(), findFirst: jest.fn(), create: jest.fn(), update: jest.fn() },
+    communityEventTicketCap: { findMany: jest.fn(), upsert: jest.fn(), createMany: jest.fn() },
     order: { findUnique: jest.fn(), findMany: jest.fn(), count: jest.fn(), updateMany: jest.fn() },
     interest: { findFirst: jest.fn(), findUnique: jest.fn(), findMany: jest.fn(), create: jest.fn(), update: jest.fn() },
     interestCategory: { deleteMany: jest.fn().mockResolvedValue({}), createMany: jest.fn().mockResolvedValue({}) },
@@ -72,6 +76,7 @@ function makePrisma() {
     Array.isArray(fn) ? Promise.all(fn) : fn(prisma),
   );
   prisma.$executeRaw = jest.fn().mockResolvedValue(1);
+  prisma.$queryRaw = jest.fn().mockResolvedValue([]);
   return prisma;
 }
 
@@ -1675,6 +1680,182 @@ describe('AdminService', () => {
 
       const result = await service.countUnreadMeetdayChats();
       expect(result).toBe(1);
+    });
+  });
+
+  // ── Ticketed Event Poster & Per-Tier Community Caps ──────────────────────────
+
+  describe('Ticketed Event Poster & Per-Tier Community Caps', () => {
+    it('createTicketedEvent() persists optional COVER EventMedia and rejects invalid posterKey prefixes', async () => {
+      prisma.event.findUnique.mockResolvedValue(null);
+      prisma.event.create.mockResolvedValue({
+        id: 'ev-1',
+        slug: 'summer-bash',
+        title: 'Summer Bash',
+        tickets: [{ id: 't-1' }],
+        media: [{ url: 'events/ticketed-pre/cover/abc.png', type: 'COVER', order: 0 }],
+      });
+
+      await service.createTicketedEvent(adminId, {
+        title: 'Summer Bash',
+        slug: 'summer-bash',
+        eventDate: new Date(Date.now() + 86400_000).toISOString(),
+        startTime: '6:00 PM',
+        endTime: '10:00 PM',
+        venueName: 'Club',
+        city: 'Bengaluru',
+        posterKey: 'events/ticketed-pre/cover/abc.png',
+        tickets: [{ name: 'GA', price: 500, totalCapacity: 50 }],
+      });
+
+      expect(prisma.event.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            media: {
+              create: [{ url: 'events/ticketed-pre/cover/abc.png', type: 'COVER', order: 0 }],
+            },
+          }),
+        }),
+      );
+
+      await expect(
+        service.createTicketedEvent(adminId, {
+          title: 'Bad Poster',
+          slug: 'bad-poster',
+          eventDate: new Date(Date.now() + 86400_000).toISOString(),
+          startTime: '6:00 PM',
+          endTime: '10:00 PM',
+          venueName: 'Club',
+          city: 'Bengaluru',
+          posterKey: 'https://evil.example.com/poster.png',
+          tickets: [{ name: 'GA', price: 500, totalCapacity: 50 }],
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('updateTicketedEvent() rejects shrinking tier capacity below allocated community caps', async () => {
+      prisma.event.findUnique.mockResolvedValue({
+        id: 'ev-1',
+        kind: 'TICKETED_ONLY',
+        slug: 'summer-bash',
+        eventDate: new Date(Date.now() + 86400_000),
+        endDate: null,
+        tickets: [
+          {
+            id: 't-1',
+            name: 'VIP',
+            soldCount: 2,
+            _count: { orderItems: 1 },
+            communityTicketCaps: [{ maxTickets: 15 }, { maxTickets: 20 }],
+          },
+        ],
+      });
+
+      await expect(
+        service.updateTicketedEvent('ev-1', adminId, {
+          tickets: [{ id: 't-1', name: 'VIP', price: 1000, totalCapacity: 30 }],
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('addEventEligibility() enforces sum(finite community caps) <= EventTicket.totalCapacity', async () => {
+      prisma.event.findUnique.mockResolvedValue({ id: 'ev-1', kind: 'TICKETED_ONLY' });
+      prisma.hostProfile.findMany.mockResolvedValue([{ id: 'hp-2' }, { id: 'hp-3' }]);
+      prisma.eventTicket.findMany.mockResolvedValue([
+        { id: 't-1', name: 'VIP', price: '1000', totalCapacity: 20, soldCount: 0 },
+      ]);
+      prisma.communityEventEligibility.findMany.mockResolvedValue([
+        { hostProfileId: 'hp-1', communityCode: 'EXIST123' },
+      ]);
+      prisma.communityEventTicketCap.findMany.mockResolvedValue([
+        { ticketId: 't-1', maxTickets: 12 },
+      ]);
+
+      // 12 already allocated + 5 * 2 new communities = 22 > 20 -> reject
+      await expect(
+        service.addEventEligibility('ev-1', {
+          hostProfileIds: ['hp-2', 'hp-3'],
+          tierCaps: [{ ticketId: 't-1', maxTickets: 5 }],
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      // 12 already allocated + 4 * 2 new communities = 20 <= 20 -> succeed
+      prisma.communityEventEligibility.create
+        .mockResolvedValueOnce({
+          id: 'elig-2',
+          eventId: 'ev-1',
+          hostProfileId: 'hp-2',
+          communityCode: 'CODE2222',
+          maxTickets: null,
+          soldCount: 0,
+          isActive: true,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          hostProfile: {
+            id: 'hp-2',
+            displayName: 'Comm 2',
+            communityName: 'Comm 2',
+            user: { id: 'u2', firstName: 'A', lastName: 'B', email: 'c2@test.com' },
+          },
+          ticketCaps: [{ ticketId: 't-1', maxTickets: 4, soldCount: 0 }],
+        })
+        .mockResolvedValueOnce({
+          id: 'elig-3',
+          eventId: 'ev-1',
+          hostProfileId: 'hp-3',
+          communityCode: 'CODE3333',
+          maxTickets: null,
+          soldCount: 0,
+          isActive: true,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          hostProfile: {
+            id: 'hp-3',
+            displayName: 'Comm 3',
+            communityName: 'Comm 3',
+            user: { id: 'u3', firstName: 'C', lastName: 'D', email: 'c3@test.com' },
+          },
+          ticketCaps: [{ ticketId: 't-1', maxTickets: 4, soldCount: 0 }],
+        });
+
+      const added = await service.addEventEligibility('ev-1', {
+        hostProfileIds: ['hp-2', 'hp-3'],
+        tierCaps: [{ ticketId: 't-1', maxTickets: 4 }],
+      });
+      expect(added).toHaveLength(2);
+      expect(added[0].tierCaps).toEqual([
+        expect.objectContaining({ ticketId: 't-1', maxTickets: 4, soldCount: 0 }),
+      ]);
+    });
+
+    it('updateEventEligibility() enforces soldCount floor and total tier capacity cap across communities', async () => {
+      prisma.communityEventEligibility.findFirst.mockResolvedValue({
+        id: 'elig-1',
+        eventId: 'ev-1',
+        soldCount: 3,
+        event: { kind: 'TICKETED_ONLY' },
+      });
+      prisma.eventTicket.findMany.mockResolvedValue([
+        { id: 't-1', name: 'VIP', price: '1000', totalCapacity: 20, soldCount: 5 },
+      ]);
+      prisma.communityEventTicketCap.findMany.mockResolvedValue([
+        { eligibilityId: 'elig-1', ticketId: 't-1', maxTickets: 6, soldCount: 3 },
+        { eligibilityId: 'elig-2', ticketId: 't-1', maxTickets: 12, soldCount: 2 },
+      ]);
+
+      // Below sold count (2 < 3)
+      await expect(
+        service.updateEventEligibility('ev-1', 'elig-1', {
+          tierCaps: [{ ticketId: 't-1', maxTickets: 2 }],
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      // Other community has 12 -> 12 + 9 = 21 > 20
+      await expect(
+        service.updateEventEligibility('ev-1', 'elig-1', {
+          tierCaps: [{ ticketId: 't-1', maxTickets: 9 }],
+        }),
+      ).rejects.toThrow(BadRequestException);
     });
   });
 });

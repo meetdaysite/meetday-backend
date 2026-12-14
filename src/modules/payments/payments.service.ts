@@ -1,17 +1,20 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   InternalServerErrorException,
   Logger,
   NotFoundException,
   OnModuleInit,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
-import { OrdersService } from '../orders/orders.service';
+import { RedisService } from '../../common/redis/redis.service';
+import { LateCapacityExhaustedError, OrdersService } from '../orders/orders.service';
 import { InitiatePaymentDto } from './dto/initiate-payment.dto';
 import { VerifyPaymentDto } from './dto/verify-payment.dto';
 
@@ -29,6 +32,7 @@ export class PaymentsService implements OnModuleInit {
     private readonly configService: ConfigService,
     private readonly prisma: PrismaService,
     private readonly ordersService: OrdersService,
+    @Optional() private readonly redisService?: RedisService,
   ) {
     this.keyId = this.configService.get<string>('razorpay.keyId');
     this.keySecret = this.configService.get<string>('razorpay.keySecret');
@@ -60,10 +64,26 @@ export class PaymentsService implements OnModuleInit {
       select: {
         id: true,
         userId: true,
+        eventId: true,
+        bookingId: true,
         status: true,
         totalAmount: true,
+        buyerPhone: true,
         razorpayOrderId: true,
-        event: { select: { kind: true } },
+        createdAt: true,
+        user: { select: { email: true, firstName: true, lastName: true, phone: true } },
+        event: { select: { kind: true, title: true } },
+        items: {
+          take: 1,
+          select: {
+            attendees: {
+              where: { cancelledAt: null },
+              take: 1,
+              orderBy: { isLead: 'desc' },
+              select: { fullName: true },
+            },
+          },
+        },
       },
     });
 
@@ -75,13 +95,50 @@ export class PaymentsService implements OnModuleInit {
     if (order.status !== 'PENDING_PAYMENT')
       throw new BadRequestException(`Order is already ${order.status.toLowerCase().replace('_', ' ')}`);
 
+    if (
+      order.createdAt instanceof Date &&
+      typeof (this.ordersService as any).isHoldExpired === 'function' &&
+      this.ordersService.isHoldExpired(order.createdAt, order.event?.kind)
+    ) {
+      await (this.ordersService as any).releaseExpiredPendingOrder?.(order.id);
+      throw new BadRequestException(
+        'Your ticket reservation expired. Ticket availability has been refreshed — please try again.',
+      );
+    }
+
     const amountInPaise = Math.round(Number(order.totalAmount) * 100);
     if (amountInPaise < 100)
       throw new BadRequestException('Order amount is below the minimum chargeable amount');
 
+    const leadAttendeeName = order.items?.[0]?.attendees?.[0]?.fullName?.trim();
+    const userFullName = [order.user?.firstName, order.user?.lastName].filter(Boolean).join(' ').trim();
+    const prefillName = leadAttendeeName || userFullName || undefined;
+    const prefillEmail = order.user?.email?.trim() || undefined;
+    const prefillContact = order.buyerPhone?.trim() || order.user?.phone?.trim() || undefined;
+    const prefill =
+      prefillName || prefillEmail || prefillContact
+        ? {
+            ...(prefillName ? { name: prefillName } : {}),
+            ...(prefillEmail ? { email: prefillEmail } : {}),
+            ...(prefillContact ? { contact: prefillContact } : {}),
+          }
+        : undefined;
+
     if (order.razorpayOrderId) {
-      return { razorpayOrderId: order.razorpayOrderId, amount: amountInPaise, currency: 'INR', keyId: this.keyId };
+      return {
+        razorpayOrderId: order.razorpayOrderId,
+        amount: amountInPaise,
+        currency: 'INR',
+        keyId: this.keyId,
+        ...(prefill ? { prefill } : {}),
+      };
     }
+
+    const rzpNotes: Record<string, string> = {
+      ...(order.bookingId ? { bookingId: order.bookingId } : {}),
+      ...(order.eventId ? { eventId: order.eventId } : {}),
+      ...(prefillEmail ? { buyerEmail: prefillEmail } : {}),
+    };
 
     let razorpayOrder: any;
     try {
@@ -89,6 +146,7 @@ export class PaymentsService implements OnModuleInit {
         amount: amountInPaise,
         currency: 'INR',
         receipt: dto.orderId,
+        ...(Object.keys(rzpNotes).length > 0 ? { notes: rzpNotes } : {}),
       });
     } catch (err: any) {
       const rzpError = err?.error ?? err;
@@ -108,7 +166,99 @@ export class PaymentsService implements OnModuleInit {
 
     this.logger.log(`Razorpay order created: ${razorpayOrder.id} for internal order: ${dto.orderId}`);
 
-    return { razorpayOrderId: razorpayOrder.id, amount: amountInPaise, currency: 'INR', keyId: this.keyId };
+    return {
+      razorpayOrderId: razorpayOrder.id,
+      amount: amountInPaise,
+      currency: 'INR',
+      keyId: this.keyId,
+      ...(prefill ? { prefill } : {}),
+    };
+  }
+
+  private async refundCapturedLatePayment(params: {
+    orderId: string;
+    userId: string;
+    razorpayPaymentId: string;
+    amountPaise: number;
+    eventTitle: string;
+  }): Promise<'refunded' | 'already_refunded' | 'failed'> {
+    const existingRefund = await this.prisma.refund.findFirst({
+      where: {
+        orderId: params.orderId,
+        status: { in: ['PENDING', 'PROCESSING', 'COMPLETED'] },
+      },
+      select: { id: true },
+    });
+    if (existingRefund) {
+      return 'already_refunded';
+    }
+
+    const lockKey = `late_refund:${params.razorpayPaymentId}`;
+    let lockToken: string | null = null;
+    if (typeof (this.redisService as any)?.tryAcquireLock === 'function') {
+      const lockRes = await this.redisService!.tryAcquireLock(lockKey, 30_000);
+      if (lockRes.status === 'busy') {
+        return 'already_refunded';
+      }
+      if (lockRes.status === 'acquired') {
+        lockToken = lockRes.token;
+      }
+    }
+
+    try {
+      const doubleCheck = await this.prisma.refund.findFirst({
+        where: {
+          orderId: params.orderId,
+          status: { in: ['PENDING', 'PROCESSING', 'COMPLETED'] },
+        },
+        select: { id: true },
+      });
+      if (doubleCheck) {
+        return 'already_refunded';
+      }
+
+      if (params.amountPaise <= 0) {
+        return 'already_refunded';
+      }
+
+      try {
+        const rzpRefund = await this.razorpay.payments.refund(params.razorpayPaymentId, {
+          amount: params.amountPaise,
+          speed: 'optimum',
+          notes: {
+            reason: 'LATE_PAYMENT_CAPACITY_EXHAUSTED',
+            orderId: params.orderId,
+          },
+        });
+        await this.ordersService.recordLatePaymentRefund({
+          orderId: params.orderId,
+          userId: params.userId,
+          razorpayPaymentId: params.razorpayPaymentId,
+          amountPaise: params.amountPaise,
+          eventTitle: params.eventTitle,
+          razorpayRefundId: rzpRefund?.id ?? `refund_${params.razorpayPaymentId}`,
+        });
+        return 'refunded';
+      } catch (refundErr) {
+        const errMsg = refundErr instanceof Error ? refundErr.message : 'Automatic refund failed';
+        this.logger.error(
+          `Failed automatic Razorpay refund for late order ${params.orderId}: ${errMsg}`,
+        );
+        await this.ordersService.recordLatePaymentRefund({
+          orderId: params.orderId,
+          userId: params.userId,
+          razorpayPaymentId: params.razorpayPaymentId,
+          amountPaise: params.amountPaise,
+          eventTitle: params.eventTitle,
+          failureReason: errMsg,
+        });
+        return 'failed';
+      }
+    } finally {
+      if (lockToken && typeof (this.redisService as any)?.releaseLock === 'function') {
+        await this.redisService!.releaseLock(lockKey, lockToken);
+      }
+    }
   }
 
   async verifyPayment(userId: string, dto: VerifyPaymentDto, userRoles?: string[]) {
@@ -145,7 +295,20 @@ export class PaymentsService implements OnModuleInit {
       return { message: 'Order confirmed' };
     }
 
-    return this.ordersService.confirmOrder(dto.internalOrderId, userId, dto.razorpayPaymentId);
+    try {
+      return await this.ordersService.confirmOrder(dto.internalOrderId, userId, dto.razorpayPaymentId);
+    } catch (err) {
+      if (err instanceof LateCapacityExhaustedError && err.context) {
+        await this.refundCapturedLatePayment({
+          ...err.context,
+          razorpayPaymentId: dto.razorpayPaymentId,
+        });
+        throw new ConflictException(
+          'Your ticket hold expired and seats sold out before confirmation. A full automatic refund has been initiated.',
+        );
+      }
+      throw err;
+    }
   }
 
   verifyWebhookSignature(rawBody: Buffer | undefined, signature: string | undefined): void {
@@ -203,49 +366,15 @@ export class PaymentsService implements OnModuleInit {
     );
 
     if (outcome.outcome === 'late_no_capacity') {
-      const existingRefund = await this.prisma.refund.findFirst({
-        where: {
-          orderId: outcome.orderId,
-          status: { in: ['PENDING', 'PROCESSING', 'COMPLETED'] },
-        },
-        select: { id: true },
+      const refundOutcome = await this.refundCapturedLatePayment({
+        orderId: outcome.orderId,
+        userId: outcome.userId,
+        razorpayPaymentId,
+        amountPaise: outcome.amountPaise,
+        eventTitle: outcome.eventTitle,
       });
-      if (existingRefund) {
+      if (refundOutcome === 'already_refunded') {
         return { status: 'ok', outcome: 'already_refunded', orderId: outcome.orderId };
-      }
-
-      if (outcome.amountPaise > 0) {
-        try {
-          const rzpRefund = await this.razorpay.payments.refund(razorpayPaymentId, {
-            amount: outcome.amountPaise,
-            speed: 'optimum',
-            notes: {
-              reason: 'LATE_PAYMENT_CAPACITY_EXHAUSTED',
-              orderId: outcome.orderId,
-            },
-          });
-          await this.ordersService.recordLatePaymentRefund({
-            orderId: outcome.orderId,
-            userId: outcome.userId,
-            razorpayPaymentId,
-            amountPaise: outcome.amountPaise,
-            eventTitle: outcome.eventTitle,
-            razorpayRefundId: rzpRefund?.id ?? `refund_${razorpayPaymentId}`,
-          });
-        } catch (refundErr) {
-          const errMsg = refundErr instanceof Error ? refundErr.message : 'Automatic refund failed';
-          this.logger.error(
-            `Failed automatic Razorpay refund for late order ${outcome.orderId}: ${errMsg}`,
-          );
-          await this.ordersService.recordLatePaymentRefund({
-            orderId: outcome.orderId,
-            userId: outcome.userId,
-            razorpayPaymentId,
-            amountPaise: outcome.amountPaise,
-            eventTitle: outcome.eventTitle,
-            failureReason: errMsg,
-          });
-        }
       }
     }
 

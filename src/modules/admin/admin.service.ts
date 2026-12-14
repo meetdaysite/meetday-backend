@@ -9,7 +9,7 @@ import {
 import { InjectQueue } from '@nestjs/bull';
 import { Queue } from 'bull';
 import { ConfigService } from '@nestjs/config';
-import { EventKind, EventStatus, OrderStatus, Prisma, SponsorshipStatus, Visibility } from '@prisma/client';
+import { EventKind, EventStatus, MediaType, OrderStatus, Prisma, SponsorshipStatus, Visibility } from '@prisma/client';
 import * as crypto from 'crypto';
 import * as firebaseAdmin from 'firebase-admin';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -1268,6 +1268,17 @@ export class AdminService {
     return { message: 'Event approved successfully' };
   }
 
+  private normalizeTicketedPosterKey(rawKey: string): string {
+    const trimmed = rawKey.trim();
+    if (!trimmed || /^https?:\/\//i.test(trimmed) || trimmed.includes('..')) {
+      throw new BadRequestException('Invalid event poster key');
+    }
+    if (!trimmed.startsWith('events/') && !/^hosts\/[^/]+\/event-media\//.test(trimmed)) {
+      throw new BadRequestException('Invalid event poster storage key');
+    }
+    return trimmed;
+  }
+
   async createTicketedEvent(adminId: string, dto: CreateAdminEventDto) {
     const slug = dto.slug.trim().toLowerCase();
     if (!/^[a-z0-9-]{3,40}$/.test(slug)) {
@@ -1291,6 +1302,8 @@ export class AdminService {
     if (endDate && endDate < eventDate) {
       throw new BadRequestException('endDate cannot be before eventDate');
     }
+
+    const posterKey = dto.posterKey?.trim() ? this.normalizeTicketedPosterKey(dto.posterKey) : null;
 
     const existingSlug = await this.prisma.event.findUnique({
       where: { slug },
@@ -1334,9 +1347,17 @@ export class AdminService {
               description: t.description?.trim() || null,
             })),
           },
+          ...(posterKey
+            ? {
+                media: {
+                  create: [{ url: posterKey, type: MediaType.COVER, order: 0 }],
+                },
+              }
+            : {}),
         },
         include: {
           tickets: true,
+          media: { orderBy: { order: 'asc' } },
         },
       });
     });
@@ -1352,6 +1373,7 @@ export class AdminService {
         slug: created.slug,
         title: created.title,
         tierCount: created.tickets.length,
+        hasPoster: Boolean(posterKey),
       },
     });
 
@@ -1363,7 +1385,10 @@ export class AdminService {
       where: { id: eventId },
       include: {
         tickets: {
-          include: { _count: { select: { orderItems: true } } },
+          include: {
+            _count: { select: { orderItems: true } },
+            communityTicketCaps: { select: { maxTickets: true } },
+          },
         },
       },
     });
@@ -1414,6 +1439,13 @@ export class AdminService {
       throw new BadRequestException('endDate cannot be before eventDate');
     }
 
+    const nextPosterKey =
+      dto.posterKey === undefined
+        ? undefined
+        : dto.posterKey === null || dto.posterKey.trim() === ''
+          ? null
+          : this.normalizeTicketedPosterKey(dto.posterKey);
+
     const existingById = new Map(existing.tickets.map((t) => [t.id, t]));
     if (dto.tickets) {
       const keepIds = new Set(dto.tickets.map((t) => t.id).filter((id): id is string => Boolean(id)));
@@ -1435,6 +1467,15 @@ export class AdminService {
               `Capacity for "${t.name}" cannot be reduced below sold count (${prev.soldCount})`,
             );
           }
+          const allocatedSum = (prev.communityTicketCaps ?? []).reduce(
+            (sum, c) => sum + (c.maxTickets ?? 0),
+            0,
+          );
+          if (t.totalCapacity < allocatedSum) {
+            throw new BadRequestException(
+              `Capacity for "${t.name}" cannot be reduced below total allocated community caps (${allocatedSum})`,
+            );
+          }
         }
       }
     }
@@ -1446,6 +1487,7 @@ export class AdminService {
         if (toDeleteIds.length > 0) {
           await tx.eventTicket.deleteMany({ where: { id: { in: toDeleteIds } } });
         }
+        const newlyCreatedTicketIds: string[] = [];
         for (const t of dto.tickets) {
           if (t.id) {
             await tx.eventTicket.update({
@@ -1459,7 +1501,7 @@ export class AdminService {
               },
             });
           } else {
-            await tx.eventTicket.create({
+            const createdTier = await tx.eventTicket.create({
               data: {
                 eventId,
                 name: t.name.trim(),
@@ -1468,8 +1510,38 @@ export class AdminService {
                 totalCapacity: t.totalCapacity,
                 description: t.description?.trim() || null,
               },
+              select: { id: true },
+            });
+            newlyCreatedTicketIds.push(createdTier.id);
+          }
+        }
+        if (newlyCreatedTicketIds.length > 0) {
+          const eligibilities = await tx.communityEventEligibility.findMany({
+            where: { eventId },
+            select: { id: true },
+          });
+          if (eligibilities.length > 0) {
+            await tx.communityEventTicketCap.createMany({
+              data: eligibilities.flatMap((el) =>
+                newlyCreatedTicketIds.map((ticketId) => ({
+                  eligibilityId: el.id,
+                  ticketId,
+                  maxTickets: null,
+                  soldCount: 0,
+                })),
+              ),
+              skipDuplicates: true,
             });
           }
+        }
+      }
+
+      if (nextPosterKey !== undefined) {
+        await tx.eventMedia.deleteMany({ where: { eventId, type: MediaType.COVER } });
+        if (nextPosterKey !== null) {
+          await tx.eventMedia.create({
+            data: { eventId, url: nextPosterKey, type: MediaType.COVER, order: 0 },
+          });
         }
       }
 
@@ -1492,7 +1564,10 @@ export class AdminService {
           ...(nextSlug !== undefined ? { slug: nextSlug } : {}),
           ...(dto.tickets ? { isFree: dto.tickets.every((t) => t.price === 0) } : {}),
         },
-        include: { tickets: true },
+        include: {
+          tickets: true,
+          media: { orderBy: { order: 'asc' } },
+        },
       });
     });
 
@@ -1575,23 +1650,47 @@ export class AdminService {
     return code;
   }
 
-  private formatEligibilityRow(row: {
-    id: string;
-    eventId: string;
-    hostProfileId: string;
-    communityCode: string;
-    maxTickets: number | null;
-    soldCount: number;
-    isActive: boolean;
-    createdAt: Date;
-    updatedAt: Date;
-    hostProfile: {
+  private formatEligibilityRow(
+    row: {
       id: string;
-      displayName: string | null;
-      communityName: string | null;
-      user: { id: string; firstName: string; lastName: string; email: string | null };
-    };
-  }) {
+      eventId: string;
+      hostProfileId: string;
+      communityCode: string;
+      maxTickets: number | null;
+      soldCount: number;
+      isActive: boolean;
+      createdAt: Date;
+      updatedAt: Date;
+      hostProfile: {
+        id: string;
+        displayName: string | null;
+        communityName: string | null;
+        user: { id: string; firstName: string; lastName: string; email: string | null };
+      };
+      ticketCaps?: Array<{
+        ticketId: string;
+        maxTickets: number | null;
+        soldCount: number;
+      }>;
+    },
+    eventTiers?: Array<{ id: string; name: string; price: unknown; totalCapacity: number; soldCount: number }>,
+    allocatedByTicketId?: Map<string, number>,
+  ) {
+    const capByTicketId = new Map((row.ticketCaps ?? []).map((c) => [c.ticketId, c]));
+    const tierCaps = (eventTiers ?? []).map((t) => {
+      const cap = capByTicketId.get(t.id);
+      return {
+        ticketId: t.id,
+        tierName: t.name,
+        tierPrice: Number(t.price),
+        totalCapacity: t.totalCapacity,
+        eventSoldCount: t.soldCount,
+        maxTickets: cap?.maxTickets ?? null,
+        soldCount: cap?.soldCount ?? 0,
+        allocatedAcrossAll: allocatedByTicketId?.get(t.id) ?? (cap?.maxTickets ?? 0),
+      };
+    });
+
     return {
       id: row.id,
       eventId: row.eventId,
@@ -1604,7 +1703,26 @@ export class AdminService {
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
       hostProfile: row.hostProfile,
+      tierCaps,
     };
+  }
+
+  private validateRequestedTierCaps(
+    tierCapsInput: Array<{ ticketId: string; maxTickets: number | null }> | undefined,
+    eventTiers: Array<{ id: string; name: string; totalCapacity: number }>,
+  ): Map<string, number | null> {
+    const tierIds = new Set(eventTiers.map((t) => t.id));
+    const capMap = new Map<string, number | null>();
+    for (const item of tierCapsInput ?? []) {
+      if (capMap.has(item.ticketId)) {
+        throw new BadRequestException('Duplicate ticket tier in tierCaps');
+      }
+      if (!tierIds.has(item.ticketId)) {
+        throw new BadRequestException(`Ticket tier ${item.ticketId} does not belong to this event`);
+      }
+      capMap.set(item.ticketId, item.maxTickets ?? null);
+    }
+    return capMap;
   }
 
   async addEventEligibility(eventId: string, dto: AddEventEligibilityDto) {
@@ -1626,64 +1744,111 @@ export class AdminService {
       throw new BadRequestException('One or more community (hostProfileId) IDs do not exist');
     }
 
-    const existing = await this.prisma.communityEventEligibility.findMany({
-      where: { eventId },
-      select: { hostProfileId: true, communityCode: true },
-    });
-    const existingHostSet = new Set(existing.map((e) => e.hostProfileId));
-    const usedCodes = new Set(existing.map((e) => e.communityCode));
+    return this.prisma.$transaction(async (tx) => {
+      if (typeof (tx as any).$queryRaw === 'function') {
+        await (tx as any).$queryRaw`
+          SELECT id FROM event_tickets WHERE "eventId" = ${eventId} ORDER BY id ASC FOR UPDATE
+        `;
+      }
 
-    const toCreate = uniqueHostIds.filter((id) => !existingHostSet.has(id));
-    if (toCreate.length === 0) {
-      return [];
-    }
+      const [eventTiers, existing, existingCaps] = await Promise.all([
+        tx.eventTicket.findMany({
+          where: { eventId },
+          orderBy: { price: 'asc' },
+          select: { id: true, name: true, price: true, totalCapacity: true, soldCount: true },
+        }),
+        tx.communityEventEligibility.findMany({
+          where: { eventId },
+          select: { hostProfileId: true, communityCode: true },
+        }),
+        tx.communityEventTicketCap.findMany({
+          where: { eligibility: { eventId } },
+          select: { ticketId: true, maxTickets: true },
+        }),
+      ]);
 
-    const createdRows = [];
-    for (const hostProfileId of toCreate) {
-      let created = null;
-      for (let attempt = 0; attempt < 15; attempt++) {
+      const existingHostSet = new Set(existing.map((e) => e.hostProfileId));
+      const usedCodes = new Set(existing.map((e) => e.communityCode));
+      const toCreate = uniqueHostIds.filter((id) => !existingHostSet.has(id));
+      if (toCreate.length === 0) {
+        return [];
+      }
+
+      const requestedCaps = this.validateRequestedTierCaps(dto.tierCaps, eventTiers);
+      const allocatedByTicketId = new Map<string, number>();
+      for (const cap of existingCaps) {
+        if (cap.maxTickets !== null) {
+          allocatedByTicketId.set(
+            cap.ticketId,
+            (allocatedByTicketId.get(cap.ticketId) ?? 0) + cap.maxTickets,
+          );
+        }
+      }
+
+      // Enforce invariant: total finite caps across all communities <= EventTicket.totalCapacity
+      for (const tier of eventTiers) {
+        const perCommunityCap = requestedCaps.get(tier.id) ?? null;
+        if (perCommunityCap === null) continue;
+        const currentAllocated = allocatedByTicketId.get(tier.id) ?? 0;
+        const projectedTotal = currentAllocated + perCommunityCap * toCreate.length;
+        if (projectedTotal > tier.totalCapacity) {
+          const remainingAllocatable = Math.max(0, tier.totalCapacity - currentAllocated);
+          throw new BadRequestException(
+            `Total allocated cap for "${tier.name}" (${projectedTotal}) cannot exceed its total capacity (${tier.totalCapacity}). Remaining unallocated: ${remainingAllocatable}.`,
+          );
+        }
+        allocatedByTicketId.set(tier.id, projectedTotal);
+      }
+
+      const createdRows = [];
+      for (const hostProfileId of toCreate) {
         let code = this.generateCommunityCode();
-        while (usedCodes.has(code)) {
+        for (let attempt = 0; attempt < 25 && usedCodes.has(code); attempt++) {
           code = this.generateCommunityCode();
+        }
+        if (usedCodes.has(code)) {
+          throw new ConflictException('Failed to generate a unique community code; please try again');
         }
         usedCodes.add(code);
 
-        try {
-          created = await this.prisma.communityEventEligibility.create({
-            data: {
-              eventId,
-              hostProfileId,
-              communityCode: code,
-              maxTickets: dto.maxTickets ?? null,
-              isActive: true,
-            },
-            include: {
-              hostProfile: {
-                select: {
-                  id: true,
-                  displayName: true,
-                  communityName: true,
-                  user: { select: { id: true, firstName: true, lastName: true, email: true } },
-                },
+        const created = await tx.communityEventEligibility.create({
+          data: {
+            eventId,
+            hostProfileId,
+            communityCode: code,
+            maxTickets: dto.maxTickets ?? null,
+            isActive: true,
+            ...(eventTiers.length > 0
+              ? {
+                  ticketCaps: {
+                    create: eventTiers.map((tier) => ({
+                      ticketId: tier.id,
+                      maxTickets: requestedCaps.get(tier.id) ?? null,
+                      soldCount: 0,
+                    })),
+                  },
+                }
+              : {}),
+          },
+          include: {
+            hostProfile: {
+              select: {
+                id: true,
+                displayName: true,
+                communityName: true,
+                user: { select: { id: true, firstName: true, lastName: true, email: true } },
               },
             },
-          });
-          break;
-        } catch (err) {
-          if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-            continue;
-          }
-          throw err;
-        }
+            ticketCaps: {
+              select: { ticketId: true, maxTickets: true, soldCount: true },
+            },
+          },
+        });
+        createdRows.push(this.formatEligibilityRow(created, eventTiers, allocatedByTicketId));
       }
 
-      if (!created) {
-        throw new ConflictException('Failed to generate a unique community code; please try again');
-      }
-      createdRows.push(this.formatEligibilityRow(created));
-    }
-
-    return createdRows;
+      return createdRows;
+    });
   }
 
   async listEventEligibility(eventId: string) {
@@ -1696,59 +1861,161 @@ export class AdminService {
       throw new BadRequestException('Eligibility is only available for Ticketed Events');
     }
 
-    const rows = await this.prisma.communityEventEligibility.findMany({
-      where: { eventId },
-      include: {
-        hostProfile: {
-          select: {
-            id: true,
-            displayName: true,
-            communityName: true,
-            user: { select: { id: true, firstName: true, lastName: true, email: true } },
+    const [eventTiers, rows] = await Promise.all([
+      this.prisma.eventTicket.findMany({
+        where: { eventId },
+        orderBy: { price: 'asc' },
+        select: { id: true, name: true, price: true, totalCapacity: true, soldCount: true },
+      }),
+      this.prisma.communityEventEligibility.findMany({
+        where: { eventId },
+        include: {
+          hostProfile: {
+            select: {
+              id: true,
+              displayName: true,
+              communityName: true,
+              user: { select: { id: true, firstName: true, lastName: true, email: true } },
+            },
+          },
+          ticketCaps: {
+            select: { ticketId: true, maxTickets: true, soldCount: true },
           },
         },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+        orderBy: { createdAt: 'desc' },
+      }),
+    ]);
 
-    return rows.map((r) => this.formatEligibilityRow(r));
+    const allocatedByTicketId = new Map<string, number>();
+    for (const r of rows) {
+      for (const c of r.ticketCaps) {
+        if (c.maxTickets !== null) {
+          allocatedByTicketId.set(c.ticketId, (allocatedByTicketId.get(c.ticketId) ?? 0) + c.maxTickets);
+        }
+      }
+    }
+
+    return rows.map((r) => this.formatEligibilityRow(r, eventTiers, allocatedByTicketId));
   }
 
   async updateEventEligibility(eventId: string, eligibilityId: string, dto: UpdateEventEligibilityDto) {
-    const existing = await this.prisma.communityEventEligibility.findFirst({
-      where: { id: eligibilityId, eventId },
-      include: { event: { select: { kind: true } } },
-    });
-    if (!existing) throw new NotFoundException('Eligibility record not found');
-    if (existing.event.kind !== EventKind.TICKETED_ONLY) {
-      throw new BadRequestException('Eligibility can only be updated for Ticketed Events');
-    }
+    return this.prisma.$transaction(async (tx) => {
+      if (typeof (tx as any).$queryRaw === 'function') {
+        await (tx as any).$queryRaw`
+          SELECT id FROM event_tickets WHERE "eventId" = ${eventId} ORDER BY id ASC FOR UPDATE
+        `;
+      }
 
-    if (dto.maxTickets !== undefined && dto.maxTickets !== null && dto.maxTickets < existing.soldCount) {
-      throw new BadRequestException(
-        `maxTickets (${dto.maxTickets}) cannot be set below current soldCount (${existing.soldCount})`,
-      );
-    }
+      const [existing, eventTiers, allCaps] = await Promise.all([
+        tx.communityEventEligibility.findFirst({
+          where: { id: eligibilityId, eventId },
+          include: { event: { select: { kind: true } } },
+        }),
+        tx.eventTicket.findMany({
+          where: { eventId },
+          orderBy: { price: 'asc' },
+          select: { id: true, name: true, price: true, totalCapacity: true, soldCount: true },
+        }),
+        tx.communityEventTicketCap.findMany({
+          where: { eligibility: { eventId } },
+          select: { eligibilityId: true, ticketId: true, maxTickets: true, soldCount: true },
+        }),
+      ]);
 
-    const updated = await this.prisma.communityEventEligibility.update({
-      where: { id: eligibilityId },
-      data: {
-        ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
-        ...(dto.maxTickets !== undefined ? { maxTickets: dto.maxTickets } : {}),
-      },
-      include: {
-        hostProfile: {
-          select: {
-            id: true,
-            displayName: true,
-            communityName: true,
-            user: { select: { id: true, firstName: true, lastName: true, email: true } },
+      if (!existing) throw new NotFoundException('Eligibility record not found');
+      if (existing.event.kind !== EventKind.TICKETED_ONLY) {
+        throw new BadRequestException('Eligibility can only be updated for Ticketed Events');
+      }
+
+      if (dto.maxTickets !== undefined && dto.maxTickets !== null && dto.maxTickets < existing.soldCount) {
+        throw new BadRequestException(
+          `maxTickets (${dto.maxTickets}) cannot be set below current soldCount (${existing.soldCount})`,
+        );
+      }
+
+      const otherAllocatedByTicketId = new Map<string, number>();
+      const selfCapByTicketId = new Map<string, { maxTickets: number | null; soldCount: number }>();
+      for (const c of allCaps) {
+        if (c.eligibilityId === eligibilityId) {
+          selfCapByTicketId.set(c.ticketId, { maxTickets: c.maxTickets, soldCount: c.soldCount });
+        } else if (c.maxTickets !== null) {
+          otherAllocatedByTicketId.set(
+            c.ticketId,
+            (otherAllocatedByTicketId.get(c.ticketId) ?? 0) + c.maxTickets,
+          );
+        }
+      }
+
+      if (dto.tierCaps) {
+        const requestedCaps = this.validateRequestedTierCaps(dto.tierCaps, eventTiers);
+        const tierById = new Map(eventTiers.map((t) => [t.id, t]));
+
+        for (const [ticketId, nextCap] of requestedCaps.entries()) {
+          const tier = tierById.get(ticketId)!;
+          const existingCap = selfCapByTicketId.get(ticketId);
+          const currentSold = existingCap?.soldCount ?? 0;
+
+          if (nextCap !== null) {
+            if (nextCap < currentSold) {
+              throw new BadRequestException(
+                `Cap for "${tier.name}" (${nextCap}) cannot be set below sold count (${currentSold})`,
+              );
+            }
+            const otherSum = otherAllocatedByTicketId.get(ticketId) ?? 0;
+            if (otherSum + nextCap > tier.totalCapacity) {
+              const remainingAllocatable = Math.max(0, tier.totalCapacity - otherSum);
+              throw new BadRequestException(
+                `Total allocated cap for "${tier.name}" (${otherSum + nextCap}) cannot exceed its total capacity (${tier.totalCapacity}). Remaining unallocated: ${remainingAllocatable}.`,
+              );
+            }
+          }
+
+          await tx.communityEventTicketCap.upsert({
+            where: {
+              eligibilityId_ticketId: { eligibilityId, ticketId },
+            },
+            update: { maxTickets: nextCap },
+            create: {
+              eligibilityId,
+              ticketId,
+              maxTickets: nextCap,
+              soldCount: 0,
+            },
+          });
+          selfCapByTicketId.set(ticketId, { maxTickets: nextCap, soldCount: currentSold });
+        }
+      }
+
+      const updated = await tx.communityEventEligibility.update({
+        where: { id: eligibilityId },
+        data: {
+          ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+          ...(dto.maxTickets !== undefined ? { maxTickets: dto.maxTickets } : {}),
+        },
+        include: {
+          hostProfile: {
+            select: {
+              id: true,
+              displayName: true,
+              communityName: true,
+              user: { select: { id: true, firstName: true, lastName: true, email: true } },
+            },
+          },
+          ticketCaps: {
+            select: { ticketId: true, maxTickets: true, soldCount: true },
           },
         },
-      },
-    });
+      });
 
-    return this.formatEligibilityRow(updated);
+      const finalAllocatedByTicketId = new Map<string, number>();
+      for (const tier of eventTiers) {
+        const selfMax = selfCapByTicketId.get(tier.id)?.maxTickets ?? 0;
+        const otherMax = otherAllocatedByTicketId.get(tier.id) ?? 0;
+        finalAllocatedByTicketId.set(tier.id, selfMax + otherMax);
+      }
+
+      return this.formatEligibilityRow(updated, eventTiers, finalAllocatedByTicketId);
+    });
   }
 
   async regenerateEligibilityCode(eventId: string, eligibilityId: string) {
@@ -1894,13 +2161,21 @@ export class AdminService {
   async getTicketedEventCommunityReports(eventId: string) {
     const event = await this.assertTicketedOnlyEvent(eventId);
 
-    const [eligibilities, eventCoupons, orderTotalsByCommunity, couponGroups, tierGroups, attendeeGroups] =
+    const [eventTiers, eligibilities, eventCoupons, orderTotalsByCommunity, couponGroups, tierGroups, attendeeGroups] =
       await Promise.all([
+        this.prisma.eventTicket.findMany({
+          where: { eventId },
+          orderBy: { price: 'asc' },
+          select: { id: true, name: true, price: true, totalCapacity: true, soldCount: true },
+        }),
         this.prisma.communityEventEligibility.findMany({
           where: { eventId },
           include: {
             hostProfile: {
               select: { id: true, communityName: true, displayName: true },
+            },
+            ticketCaps: {
+              select: { ticketId: true, maxTickets: true, soldCount: true },
             },
           },
           orderBy: [{ createdAt: 'asc' }],
@@ -2067,6 +2342,18 @@ export class AdminService {
           usedCount: usedCountByCode.get(c.code) ?? 0,
         }));
 
+      const capByTicketId = new Map((el.ticketCaps ?? []).map((c) => [c.ticketId, c]));
+      const tierCaps = eventTiers.map((t) => {
+        const cap = capByTicketId.get(t.id);
+        return {
+          ticketId: t.id,
+          tierName: t.name,
+          totalCapacity: t.totalCapacity,
+          maxTickets: cap?.maxTickets ?? null,
+          soldCount: cap?.soldCount ?? 0,
+        };
+      });
+
       return {
         eligibilityId: el.id,
         hostProfileId: el.hostProfileId,
@@ -2075,6 +2362,7 @@ export class AdminService {
         isActive: el.isActive,
         maxTickets: el.maxTickets,
         soldCount: el.soldCount,
+        tierCaps,
         assignedCoupons,
         ...metrics,
       };
@@ -2088,6 +2376,13 @@ export class AdminService {
       isActive: true,
       maxTickets: null as number | null,
       soldCount: 0,
+      tierCaps: [] as Array<{
+        ticketId: string;
+        tierName: string;
+        totalCapacity: number;
+        maxTickets: number | null;
+        soldCount: number;
+      }>,
       assignedCoupons: [] as Array<{
         id: string;
         code: string;
@@ -2342,7 +2637,11 @@ export class AdminService {
     if (!event) throw new NotFoundException('Event not found');
 
     const signedMedia = await Promise.all(
-      event.media.map(async (m) => ({ ...m, url: await this.storageService.getPresignedDownloadUrl(m.url) })),
+      event.media.map(async (m) => ({
+        ...m,
+        key: m.url,
+        url: await this.storageService.getPresignedDownloadUrl(m.url),
+      })),
     );
     return { ...event, media: signedMedia };
   }

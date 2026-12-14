@@ -43,12 +43,35 @@ async function generateUniqueBookingId(
 }
 
 const PENDING_EXPIRY_MINUTES = 15;
+const DEFAULT_TICKETED_HOLD_MINUTES = 10;
 const RESEND_EMAIL_COOLDOWN_SECONDS = 60;
+const ORDER_IDEM_TTL_SECONDS = 120;
 
-class LateCapacityExhaustedError extends Error {
-  constructor() {
+export interface LateCapacityFailureContext {
+  orderId: string;
+  userId: string;
+  amountPaise: number;
+  eventTitle: string;
+}
+
+export class LateCapacityExhaustedError extends Error {
+  constructor(readonly context?: LateCapacityFailureContext) {
     super('Insufficient capacity for late payment confirmation');
   }
+}
+
+function sortItemsByTicketId<T extends { ticketId: string }>(items: readonly T[]): T[] {
+  return [...items].sort((a, b) => a.ticketId.localeCompare(b.ticketId));
+}
+
+function isTransientPgLockOrDeadlock(err: unknown): boolean {
+  const e = err as { code?: string; meta?: { code?: string }; message?: string } | null;
+  const code = e?.code ?? e?.meta?.code;
+  if (code === 'P2034' || code === '40P01' || code === '55P03') {
+    return true;
+  }
+  const msg = (e?.message ?? '').toLowerCase();
+  return msg.includes('deadlock') || msg.includes('lock timeout') || msg.includes('write conflict');
 }
 
 @Injectable()
@@ -76,7 +99,41 @@ export class OrdersService {
     communityAccessToken?: string,
     emailVerified = false,
     userRoles?: string[],
+    idempotencyKey?: string,
   ) {
+    const normalizedIdempotencyKey =
+      idempotencyKey?.trim() && idempotencyKey.trim().length <= 128
+        ? idempotencyKey.trim()
+        : null;
+    const idempotencyCacheKey = normalizedIdempotencyKey
+      ? `order_idem:${userId}:${dto.eventId}:${normalizedIdempotencyKey}`
+      : null;
+
+    if (idempotencyCacheKey && typeof this.redisService.get === 'function') {
+      const existingOrderId = await this.redisService.get<string>(idempotencyCacheKey).catch(() => null);
+      if (existingOrderId) {
+        const existingOrder = await this.prisma.order.findUnique({
+          where: { id: existingOrderId },
+          include: {
+            items: {
+              include: {
+                ticket: { select: { id: true, name: true, price: true } },
+                attendees: true,
+              },
+            },
+          },
+        });
+        if (
+          existingOrder &&
+          existingOrder.userId === userId &&
+          existingOrder.eventId === dto.eventId &&
+          (existingOrder.status === 'PENDING_PAYMENT' || existingOrder.status === 'CONFIRMED')
+        ) {
+          return existingOrder;
+        }
+      }
+    }
+
     const buyer = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { id: true, firstName: true, lastName: true, email: true, phone: true },
@@ -205,24 +262,10 @@ export class OrdersService {
       if (ticket.saleEndDate && ticket.saleEndDate < now)
         throw new BadRequestException(`Ticket "${ticket.name}" sales have ended`);
 
-      if (ticket.maxPerPerson) {
-        if (item.quantity > ticket.maxPerPerson)
-          throw new BadRequestException(
-            `Exceeds maximum tickets per person for "${ticket.name}" (max: ${ticket.maxPerPerson})`,
-          );
-
-        const existing = await this.prisma.orderItem.aggregate({
-          where: {
-            ticketId: ticket.id,
-            order: { userId, status: { in: ['PENDING_PAYMENT', 'CONFIRMED'] } },
-          },
-          _sum: { quantity: true },
-        });
-        const existingQty = existing._sum.quantity ?? 0;
-        if (existingQty + item.quantity > ticket.maxPerPerson)
-          throw new BadRequestException(
-            `You already have ${existingQty} ticket(s) for "${ticket.name}". Maximum allowed: ${ticket.maxPerPerson}`,
-          );
+      if (ticket.maxPerPerson && item.quantity > ticket.maxPerPerson) {
+        throw new BadRequestException(
+          `Exceeds maximum tickets per person for "${ticket.name}" (max: ${ticket.maxPerPerson})`,
+        );
       }
 
       if (!isTicketedOnly && item.quantity > 1) {
@@ -338,156 +381,259 @@ export class OrdersService {
     });
 
     // Atomic capacity increment + order creation
-    const order = await this.prisma.$transaction(async (tx) => {
-      for (const item of dto.items) {
-        const ticket = ticketMap.get(item.ticketId)!;
-        const updated = await tx.$executeRaw`
-          UPDATE event_tickets
-          SET "soldCount" = "soldCount" + ${item.quantity}
-          WHERE id = ${ticket.id}
-            AND "soldCount" + ${item.quantity} <= "totalCapacity"
-        `;
-        if (updated === 0) {
-          const fresh = await tx.eventTicket.findUnique({
-            where: { id: ticket.id },
-            select: { soldCount: true, totalCapacity: true },
-          });
-          const available = fresh ? fresh.totalCapacity - fresh.soldCount : 0;
-          throw new ConflictException({
-            message: `Not enough tickets available for "${ticket.name}"`,
-            available,
-            requested: item.quantity,
-          });
+    const sortedItems = sortItemsByTicketId(dto.items);
+    let order: any;
+    try {
+      order = await this.prisma.$transaction(async (tx) => {
+        if (typeof (tx as any).$queryRaw === 'function') {
+          await (tx as any).$queryRaw`SELECT set_config('lock_timeout', '3000', true) AS lock_timeout`;
+          await (tx as any).$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`${userId}:${dto.eventId}`}))::text AS lock_ok`;
         }
-      }
 
-      if (isTicketedOnly && communityEligibility) {
-        const eligibilityUpdated = await tx.$executeRaw`
-          UPDATE community_event_eligibilities
-          SET "soldCount" = "soldCount" + ${totalQuantity},
-              "updatedAt" = NOW()
-          WHERE id = ${communityEligibility.id}
-            AND "isActive" = true
-            AND ("maxTickets" IS NULL OR "soldCount" + ${totalQuantity} <= "maxTickets")
-        `;
-        if (eligibilityUpdated === 0) {
-          const freshElig = await tx.communityEventEligibility.findUnique({
-            where: { id: communityEligibility.id },
-            select: { maxTickets: true, soldCount: true, isActive: true },
-          });
-          if (!freshElig || !freshElig.isActive) {
-            throw new ForbiddenException('Community access is no longer active');
+        const aggClient = (tx as any).orderItem ?? this.prisma.orderItem;
+        for (const item of sortedItems) {
+          const ticket = ticketMap.get(item.ticketId)!;
+          if (ticket.maxPerPerson) {
+            const existing = await aggClient.aggregate({
+              where: {
+                ticketId: ticket.id,
+                order: { userId, status: { in: ['PENDING_PAYMENT', 'CONFIRMED'] } },
+              },
+              _sum: { quantity: true },
+            });
+            const existingQty = existing._sum.quantity ?? 0;
+            if (existingQty + item.quantity > ticket.maxPerPerson) {
+              throw new BadRequestException(
+                `You already have ${existingQty} ticket(s) for "${ticket.name}". Maximum allowed: ${ticket.maxPerPerson}`,
+              );
+            }
           }
-          const remaining =
-            freshElig.maxTickets !== null
-              ? Math.max(0, freshElig.maxTickets - freshElig.soldCount)
-              : 0;
-          throw new ConflictException({
-            message: 'Not enough tickets remaining for your community allocation',
-            available: remaining,
-            requested: totalQuantity,
-          });
         }
-      }
 
-      if (coupon) {
-        const couponUpdated = await tx.$executeRaw`
-          UPDATE coupons
-          SET "usageCount" = "usageCount" + 1
-          WHERE id = ${coupon.id}
-            AND ("maxUsages" IS NULL OR "usageCount" + 1 <= "maxUsages")
-        `;
-        if (couponUpdated === 0) throw new ConflictException('Promo code usage limit reached');
-
-        // Re-check per-user limit inside the transaction. The UPDATE above acquires an
-        // exclusive row lock on the coupon row, forcing concurrent transactions to serialize
-        // here — so by this point any competing order from the same user is already committed
-        // and visible to this count.
-        if (coupon.maxUsagesPerUser) {
-          const userUsage = await tx.order.count({
-            where: { userId, couponId: coupon.id, status: { in: ['CONFIRMED', 'PENDING_PAYMENT'] } },
-          });
-          if (userUsage >= coupon.maxUsagesPerUser)
-            throw new ConflictException('You have already used this promo code the maximum number of times');
+        for (const item of sortedItems) {
+          const ticket = ticketMap.get(item.ticketId)!;
+          const updated = await tx.$executeRaw`
+            UPDATE event_tickets
+            SET "soldCount" = "soldCount" + ${item.quantity}
+            WHERE id = ${ticket.id}
+              AND "soldCount" + ${item.quantity} <= "totalCapacity"
+              AND ("saleStartDate" IS NULL OR "saleStartDate" <= NOW())
+              AND ("saleEndDate" IS NULL OR "saleEndDate" >= NOW())
+              AND EXISTS (
+                SELECT 1 FROM events e WHERE e.id = "eventId" AND e."status" = 'PUBLISHED'
+              )
+          `;
+          if (updated === 0) {
+            const fresh = await tx.eventTicket.findUnique({
+              where: { id: ticket.id },
+              select: {
+                soldCount: true,
+                totalCapacity: true,
+                saleStartDate: true,
+                saleEndDate: true,
+                event: { select: { status: true } },
+              },
+            });
+            const txNow = new Date();
+            if (fresh?.event && fresh.event.status !== 'PUBLISHED') {
+              throw new BadRequestException('Event is no longer available for booking');
+            }
+            if (fresh?.saleStartDate && fresh.saleStartDate > txNow) {
+              throw new BadRequestException(`Ticket "${ticket.name}" sales have not started yet`);
+            }
+            if (fresh?.saleEndDate && fresh.saleEndDate < txNow) {
+              throw new BadRequestException(`Ticket "${ticket.name}" sales have ended`);
+            }
+            const available = fresh ? Math.max(0, fresh.totalCapacity - fresh.soldCount) : 0;
+            throw new ConflictException({
+              message: `Not enough tickets available for "${ticket.name}"`,
+              available,
+              requested: item.quantity,
+            });
+          }
         }
-      }
 
-      // Resolve host fee promo and compute final financials (inside tx for atomicity)
-      const promo =
-        event.platformFeeWaived || isTicketedOnly || !event.hostProfile
-          ? null
-          : await this.resolveHostFeePromoInTx(tx, event.hostProfile.id, dto.eventId);
+        if (isTicketedOnly && communityEligibility) {
+          const eligibilityUpdated = await tx.$executeRaw`
+            UPDATE community_event_eligibilities
+            SET "soldCount" = "soldCount" + ${totalQuantity},
+                "updatedAt" = NOW()
+            WHERE id = ${communityEligibility.id}
+              AND "isActive" = true
+              AND ("maxTickets" IS NULL OR "soldCount" + ${totalQuantity} <= "maxTickets")
+          `;
+          if (eligibilityUpdated === 0) {
+            const freshElig = await tx.communityEventEligibility.findUnique({
+              where: { id: communityEligibility.id },
+              select: { maxTickets: true, soldCount: true, isActive: true },
+            });
+            if (!freshElig || !freshElig.isActive) {
+              throw new ForbiddenException('Community access is no longer active');
+            }
+            const remaining =
+              freshElig.maxTickets !== null
+                ? Math.max(0, freshElig.maxTickets - freshElig.soldCount)
+                : 0;
+            throw new ConflictException({
+              message: 'Not enough tickets remaining for your community allocation',
+              available: remaining,
+              requested: totalQuantity,
+            });
+          }
 
-      let platformFee = isTicketedOnly ? 0 : Math.round(paidNetSubtotal * feeRate * 100) / 100;
-      if (promo) {
-        if (promo.discountType === 'PERCENTAGE') {
-          platformFee = Math.round(platformFee * (1 - promo.discountValue / 100) * 100) / 100;
-        } else {
-          platformFee = Math.round(Math.max(0, platformFee - promo.discountValue) * 100) / 100;
+          // Enforce per-ticket-category community caps in deterministic ticketId order
+          for (const item of sortedItems) {
+            const ticket = ticketMap.get(item.ticketId)!;
+            const capUpdated = await tx.$executeRaw`
+              UPDATE community_event_ticket_caps
+              SET "soldCount" = "soldCount" + ${item.quantity},
+                  "updatedAt" = NOW()
+              WHERE "eligibilityId" = ${communityEligibility.id}
+                AND "ticketId" = ${ticket.id}
+                AND ("maxTickets" IS NULL OR "soldCount" + ${item.quantity} <= "maxTickets")
+            `;
+            if (capUpdated === 0) {
+              const existingCap = (tx as any).communityEventTicketCap?.findUnique
+                ? await (tx as any).communityEventTicketCap.findUnique({
+                    where: {
+                      eligibilityId_ticketId: {
+                        eligibilityId: communityEligibility.id,
+                        ticketId: ticket.id,
+                      },
+                    },
+                    select: { maxTickets: true, soldCount: true },
+                  })
+                : null;
+              if (existingCap) {
+                const remaining =
+                  existingCap.maxTickets !== null
+                    ? Math.max(0, existingCap.maxTickets - existingCap.soldCount)
+                    : 0;
+                throw new ConflictException({
+                  message: `Not enough tickets remaining in your community allocation for "${ticket.name}"`,
+                  available: remaining,
+                  requested: item.quantity,
+                });
+              }
+            }
+          }
         }
-      }
-      const taxAmount = isTicketedOnly
-        ? ticketedGstMode === 'ADD'
-          ? Math.round(paidNetSubtotal * gstRate * 100) / 100
-          : 0
-        : Math.round((paidNetSubtotal + platformFee) * gstRate * 100) / 100;
-      const totalAmount = Math.round((netSubtotal + platformFee + taxAmount) * 100) / 100;
 
-      return tx.order.create({
-        data: {
-          bookingId,
-          userId,
-          eventId: dto.eventId,
-          communityEligibilityId: communityEligibility?.id ?? null,
-          buyerPhone: resolvedBuyerPhone,
-          subtotal,
-          discountAmount,
-          netSubtotal,
-          platformFee,
-          taxAmount,
-          totalAmount,
-          couponId: coupon?.id ?? null,
-          hostFeePromoId: promo?.id ?? null,
-          items: {
-            create: dto.items.map((item, itemIdx) => {
-              const ticket = ticketMap.get(item.ticketId)!;
-              const attendees = isTicketedOnly
-                ? Array.from({ length: item.quantity }, (_, idx) => ({
-                    fullName: resolvedBuyerName,
-                    email: buyerEmail,
-                    isLead: itemIdx === 0 && idx === 0,
-                    userId,
-                  }))
-                : [
-                    { fullName: resolvedBuyerName, email: buyerEmail, isLead: true, userId },
-                    ...(item.groupAttendees ?? []).map((a) => ({
-                      fullName: a.fullName,
-                      email: a.email,
-                      isLead: false,
-                      userId: userIdByEmail.get(a.email) ?? null,
-                    })),
-                  ];
-              return {
-                ticketId: item.ticketId,
-                quantity: item.quantity,
-                unitPrice: Number(ticket.price),
-                attendees: {
-                  create: attendees,
-                },
-              };
-            }),
-          },
-        },
-        include: {
-          items: {
-            include: {
-              ticket: { select: { id: true, name: true, price: true } },
-              attendees: true,
+        if (coupon) {
+          const couponUpdated = await tx.$executeRaw`
+            UPDATE coupons
+            SET "usageCount" = "usageCount" + 1
+            WHERE id = ${coupon.id}
+              AND "isActive" = true
+              AND ("validFrom" IS NULL OR "validFrom" <= NOW())
+              AND ("validUntil" IS NULL OR "validUntil" >= NOW())
+              AND ("maxUsages" IS NULL OR "usageCount" + 1 <= "maxUsages")
+          `;
+          if (couponUpdated === 0) {
+            throw new ConflictException(
+              isTicketedOnly ? 'coupon not eligible' : 'Promo code usage limit reached',
+            );
+          }
+
+          // Re-check per-user limit inside the transaction. The UPDATE above acquires an
+          // exclusive row lock on the coupon row, forcing concurrent transactions to serialize
+          // here — so by this point any competing order from the same user is already committed
+          // and visible to this count.
+          if (coupon.maxUsagesPerUser) {
+            const userUsage = await tx.order.count({
+              where: { userId, couponId: coupon.id, status: { in: ['CONFIRMED', 'PENDING_PAYMENT'] } },
+            });
+            if (userUsage >= coupon.maxUsagesPerUser)
+              throw new ConflictException('You have already used this promo code the maximum number of times');
+          }
+        }
+
+        // Resolve host fee promo and compute final financials (inside tx for atomicity)
+        const promo =
+          event.platformFeeWaived || isTicketedOnly || !event.hostProfile
+            ? null
+            : await this.resolveHostFeePromoInTx(tx, event.hostProfile.id, dto.eventId);
+
+        let platformFee = isTicketedOnly ? 0 : Math.round(paidNetSubtotal * feeRate * 100) / 100;
+        if (promo) {
+          if (promo.discountType === 'PERCENTAGE') {
+            platformFee = Math.round(platformFee * (1 - promo.discountValue / 100) * 100) / 100;
+          } else {
+            platformFee = Math.round(Math.max(0, platformFee - promo.discountValue) * 100) / 100;
+          }
+        }
+        const taxAmount = isTicketedOnly
+          ? ticketedGstMode === 'ADD'
+            ? Math.round(paidNetSubtotal * gstRate * 100) / 100
+            : 0
+          : Math.round((paidNetSubtotal + platformFee) * gstRate * 100) / 100;
+        const totalAmount = Math.round((netSubtotal + platformFee + taxAmount) * 100) / 100;
+
+        return tx.order.create({
+          data: {
+            bookingId,
+            userId,
+            eventId: dto.eventId,
+            communityEligibilityId: communityEligibility?.id ?? null,
+            buyerPhone: resolvedBuyerPhone,
+            subtotal,
+            discountAmount,
+            netSubtotal,
+            platformFee,
+            taxAmount,
+            totalAmount,
+            couponId: coupon?.id ?? null,
+            hostFeePromoId: promo?.id ?? null,
+            items: {
+              create: dto.items.map((item, itemIdx) => {
+                const ticket = ticketMap.get(item.ticketId)!;
+                const attendees = isTicketedOnly
+                  ? Array.from({ length: item.quantity }, (_, idx) => ({
+                      fullName: resolvedBuyerName,
+                      email: buyerEmail,
+                      isLead: itemIdx === 0 && idx === 0,
+                      userId,
+                    }))
+                  : [
+                      { fullName: resolvedBuyerName, email: buyerEmail, isLead: true, userId },
+                      ...(item.groupAttendees ?? []).map((a) => ({
+                        fullName: a.fullName,
+                        email: a.email,
+                        isLead: false,
+                        userId: userIdByEmail.get(a.email) ?? null,
+                      })),
+                    ];
+                return {
+                  ticketId: item.ticketId,
+                  quantity: item.quantity,
+                  unitPrice: Number(ticket.price),
+                  attendees: {
+                    create: attendees,
+                  },
+                };
+              }),
             },
           },
-        },
+          include: {
+            items: {
+              include: {
+                ticket: { select: { id: true, name: true, price: true } },
+                attendees: true,
+              },
+            },
+          },
+        });
       });
-    });
+    } catch (err) {
+      if (isTransientPgLockOrDeadlock(err)) {
+        throw new ConflictException('High ticket demand right now. Please try again in a moment.');
+      }
+      throw err;
+    }
+
+    if (idempotencyCacheKey && typeof this.redisService.set === 'function') {
+      void this.redisService.set(idempotencyCacheKey, order.id, ORDER_IDEM_TTL_SECONDS).catch(() => undefined);
+    }
 
     this.auditLogService.log({
       actorId: userId,
@@ -634,58 +780,230 @@ export class OrdersService {
     };
   }
 
-  async confirmOrder(orderId: string, userId: string, razorpayPaymentId: string | null) {
-    const order = await this.prisma.order.findUnique({
-      where: { id: orderId },
-      select: {
-        id: true,
-        userId: true,
-        eventId: true,
-        status: true,
-        event: {
-          select: {
-            kind: true,
-            status: true,
-            title: true,
-            hostProfile: { select: { userId: true } },
-          },
-        },
-        items: {
-          select: {
-            ticket: { select: { name: true, saleStartDate: true, saleEndDate: true } },
-          },
-        },
-      },
-    });
+  private async reclaimCancelledOrderInTx(
+    tx: Prisma.TransactionClient,
+    order: {
+      id: string;
+      userId: string;
+      totalAmount: unknown;
+      couponId: string | null;
+      communityEligibilityId: string | null;
+      event: { status: string; title: string };
+      items: Array<{ ticketId: string; quantity: number }>;
+    },
+    razorpayPaymentId: string,
+  ): Promise<void> {
+    const amountPaise = Math.round(Number(order.totalAmount ?? 0) * 100);
+    const context: LateCapacityFailureContext = {
+      orderId: order.id,
+      userId: order.userId,
+      amountPaise,
+      eventTitle: order.event.title,
+    };
 
-    if (!order) throw new NotFoundException('Order not found');
-    if (order.userId !== userId) throw new ForbiddenException('You do not own this order');
-    if (order.status !== 'PENDING_PAYMENT')
-      throw new BadRequestException(`Order is already ${order.status.toLowerCase().replace('_', ' ')}`);
-
-    if (order.event.status !== 'PUBLISHED')
-      throw new BadRequestException('This event is no longer available');
-
-    const now = new Date();
-    for (const item of order.items) {
-      const { name, saleStartDate, saleEndDate } = item.ticket;
-      if (saleStartDate && saleStartDate > now)
-        throw new BadRequestException(`Ticket "${name}" sales have not started yet`);
-      if (saleEndDate && saleEndDate < now)
-        throw new BadRequestException(`Ticket "${name}" sales have ended`);
+    if (order.event.status !== 'PUBLISHED') {
+      throw new LateCapacityExhaustedError(context);
     }
 
-    await this.prisma.order.update({
-      where: { id: orderId },
-      data: { status: 'CONFIRMED', confirmedAt: new Date(), razorpayPaymentId },
+    for (const item of sortItemsByTicketId(order.items)) {
+      const updated = await tx.$executeRaw`
+        UPDATE event_tickets
+        SET "soldCount" = "soldCount" + ${item.quantity}
+        WHERE id = ${item.ticketId}
+          AND "soldCount" + ${item.quantity} <= "totalCapacity"
+      `;
+      if (updated === 0) throw new LateCapacityExhaustedError(context);
+    }
+
+    if (order.communityEligibilityId) {
+      const totalQty = order.items.reduce((sum, item) => sum + item.quantity, 0);
+      if (totalQty > 0) {
+        const eligUpdated = await tx.$executeRaw`
+          UPDATE community_event_eligibilities
+          SET "soldCount" = "soldCount" + ${totalQty},
+              "updatedAt" = NOW()
+          WHERE id = ${order.communityEligibilityId}
+            AND "isActive" = true
+            AND ("maxTickets" IS NULL OR "soldCount" + ${totalQty} <= "maxTickets")
+        `;
+        if (eligUpdated === 0) throw new LateCapacityExhaustedError(context);
+      }
+
+      for (const item of sortItemsByTicketId(order.items)) {
+        const capUpdated = await tx.$executeRaw`
+          UPDATE community_event_ticket_caps
+          SET "soldCount" = "soldCount" + ${item.quantity},
+              "updatedAt" = NOW()
+          WHERE "eligibilityId" = ${order.communityEligibilityId}
+            AND "ticketId" = ${item.ticketId}
+            AND ("maxTickets" IS NULL OR "soldCount" + ${item.quantity} <= "maxTickets")
+        `;
+        if (capUpdated === 0) {
+          const existingCap = (tx as any).communityEventTicketCap?.findUnique
+            ? await (tx as any).communityEventTicketCap.findUnique({
+                where: {
+                  eligibilityId_ticketId: {
+                    eligibilityId: order.communityEligibilityId,
+                    ticketId: item.ticketId,
+                  },
+                },
+                select: { maxTickets: true },
+              })
+            : null;
+          if (existingCap) throw new LateCapacityExhaustedError(context);
+        }
+      }
+    }
+
+    if (order.couponId) {
+      const couponUpdated = await tx.$executeRaw`
+        UPDATE coupons
+        SET "usageCount" = "usageCount" + 1
+        WHERE id = ${order.couponId}
+          AND ("maxUsages" IS NULL OR "usageCount" + 1 <= "maxUsages")
+      `;
+      if (couponUpdated === 0) throw new LateCapacityExhaustedError(context);
+    }
+
+    const claim = await tx.order.updateMany({
+      where: { id: order.id, status: 'CANCELLED' },
+      data: {
+        status: 'CONFIRMED',
+        confirmedAt: new Date(),
+        cancelledAt: null,
+        cancellationReason: null,
+        razorpayPaymentId,
+      },
+    });
+    if (claim.count === 0) throw new LateCapacityExhaustedError(context);
+  }
+
+  async confirmOrder(orderId: string, userId: string, razorpayPaymentId: string | null) {
+    const result = await this.prisma.$transaction(async (tx) => {
+      if (typeof (tx as any).$queryRaw === 'function') {
+        await (tx as any).$queryRaw`SELECT id FROM orders WHERE id = ${orderId} FOR UPDATE`;
+      }
+
+      const order = await tx.order.findUnique({
+        where: { id: orderId },
+        select: {
+          id: true,
+          userId: true,
+          eventId: true,
+          status: true,
+          totalAmount: true,
+          couponId: true,
+          communityEligibilityId: true,
+          cancellationReason: true,
+          razorpayPaymentId: true,
+          event: {
+            select: {
+              kind: true,
+              status: true,
+              title: true,
+              hostProfile: { select: { userId: true } },
+            },
+          },
+          items: {
+            select: {
+              ticketId: true,
+              quantity: true,
+              ticket: { select: { name: true, saleStartDate: true, saleEndDate: true } },
+            },
+          },
+        },
+      });
+
+      if (!order) throw new NotFoundException('Order not found');
+      if (order.userId !== userId) throw new ForbiddenException('You do not own this order');
+
+      if (order.status === 'CONFIRMED' || order.status === 'PARTIALLY_REFUNDED') {
+        const samePayment =
+          (razorpayPaymentId && order.razorpayPaymentId === razorpayPaymentId) ||
+          (razorpayPaymentId === null &&
+            order.razorpayPaymentId === null &&
+            Number(order.totalAmount ?? 0) === 0);
+        if (samePayment) {
+          return {
+            confirmedNow: false as const,
+            lateRecovered: false,
+            eventId: order.eventId,
+            event: order.event,
+            communityEligibilityId: order.communityEligibilityId,
+          };
+        }
+        throw new BadRequestException(
+          `Order is already ${order.status.toLowerCase().replace('_', ' ')}`,
+        );
+      }
+
+      if (order.status === 'CANCELLED') {
+        if (
+          razorpayPaymentId !== null &&
+          order.event.kind === 'TICKETED_ONLY' &&
+          (order.cancellationReason === 'PAYMENT_TIMEOUT' ||
+            order.cancellationReason === 'USER_CANCELLED_PENDING')
+        ) {
+          await this.reclaimCancelledOrderInTx(tx, order, razorpayPaymentId);
+          return {
+            confirmedNow: true as const,
+            lateRecovered: true,
+            eventId: order.eventId,
+            event: order.event,
+            communityEligibilityId: order.communityEligibilityId,
+          };
+        }
+        throw new BadRequestException(
+          `Order is already ${order.status.toLowerCase().replace('_', ' ')}`,
+        );
+      }
+
+      if (order.status !== 'PENDING_PAYMENT') {
+        throw new BadRequestException(
+          `Order is already ${order.status.toLowerCase().replace('_', ' ')}`,
+        );
+      }
+
+      if (order.event.status !== 'PUBLISHED') {
+        throw new BadRequestException('This event is no longer available');
+      }
+
+      const now = new Date();
+      for (const item of order.items) {
+        const { name, saleStartDate, saleEndDate } = item.ticket;
+        if (saleStartDate && saleStartDate > now)
+          throw new BadRequestException(`Ticket "${name}" sales have not started yet`);
+        if (saleEndDate && saleEndDate < now)
+          throw new BadRequestException(`Ticket "${name}" sales have ended`);
+      }
+
+      const claimed = await tx.order.updateMany({
+        where: { id: orderId, status: 'PENDING_PAYMENT' },
+        data: { status: 'CONFIRMED', confirmedAt: new Date(), razorpayPaymentId },
+      });
+      if (claimed.count === 0) {
+        throw new ConflictException('Order confirmation raced with another state change');
+      }
+
+      return {
+        confirmedNow: true as const,
+        lateRecovered: false,
+        eventId: order.eventId,
+        event: order.event,
+        communityEligibilityId: order.communityEligibilityId,
+      };
     });
 
-    this.firePostConfirmationEffects({
-      orderId,
-      userId,
-      eventId: order.eventId,
-      event: order.event,
-    });
+    if (result.confirmedNow) {
+      this.firePostConfirmationEffects({
+        orderId,
+        userId,
+        eventId: result.eventId,
+        event: result.event,
+        communityEligibilityId: result.communityEligibilityId,
+        lateRecovered: result.lateRecovered,
+      });
+    }
 
     return { message: 'Order confirmed' };
   }
@@ -699,9 +1017,10 @@ export class OrdersService {
       title: string;
       hostProfile?: { userId: string } | null;
     };
+    communityEligibilityId?: string | null;
     lateRecovered?: boolean;
   }) {
-    const { orderId, userId, eventId, event, lateRecovered } = params;
+    const { orderId, userId, eventId, event, communityEligibilityId, lateRecovered } = params;
 
     this.auditLogService.log({
       actorId: userId,
@@ -728,6 +1047,20 @@ export class OrdersService {
           },
         )
         .catch((err) => this.logger.error('Failed to queue ticket-confirmation mail', err));
+
+      if (communityEligibilityId) {
+        void this.mailQueue
+          .add(
+            'community-ticket-sale',
+            { orderId },
+            {
+              jobId: `community-ticket-sale:${orderId}`,
+              attempts: 3,
+              backoff: { type: 'exponential', delay: 5000 },
+            },
+          )
+          .catch((err) => this.logger.error('Failed to queue community-ticket-sale mail', err));
+      }
     } else {
       if (event.hostProfile?.userId) {
         void this.notificationsService
@@ -800,6 +1133,12 @@ export class OrdersService {
         await this.confirmOrder(order.id, order.userId, razorpayPaymentId);
         return { outcome: 'confirmed' as const, orderId: order.id };
       } catch (err) {
+        if (err instanceof LateCapacityExhaustedError && err.context) {
+          return {
+            outcome: 'late_no_capacity' as const,
+            ...err.context,
+          };
+        }
         if (err instanceof BadRequestException && err.message.includes('already confirmed')) {
           return { outcome: 'already_confirmed' as const, orderId: order.id };
         }
@@ -807,9 +1146,12 @@ export class OrdersService {
       }
     }
 
-    // Order is CANCELLED (e.g. PAYMENT_TIMEOUT). Re-confirm if capacity still holds, otherwise refund.
+    // Order is CANCELLED (PAYMENT_TIMEOUT or USER_CANCELLED_PENDING). Re-confirm if capacity still holds, otherwise refund.
     const amountPaise = Math.round(Number(order.totalAmount) * 100);
-    if (order.cancellationReason !== 'PAYMENT_TIMEOUT' || order.event.status !== 'PUBLISHED') {
+    const eligibleForLateRecovery =
+      order.cancellationReason === 'PAYMENT_TIMEOUT' ||
+      order.cancellationReason === 'USER_CANCELLED_PENDING';
+    if (!eligibleForLateRecovery || order.event.status !== 'PUBLISHED') {
       return {
         outcome: 'late_no_capacity' as const,
         orderId: order.id,
@@ -821,52 +1163,10 @@ export class OrdersService {
 
     try {
       await this.prisma.$transaction(async (tx) => {
-        for (const item of order.items) {
-          const updated = await tx.$executeRaw`
-            UPDATE event_tickets
-            SET "soldCount" = "soldCount" + ${item.quantity}
-            WHERE id = ${item.ticketId}
-              AND "soldCount" + ${item.quantity} <= "totalCapacity"
-          `;
-          if (updated === 0) throw new LateCapacityExhaustedError();
+        if (typeof (tx as any).$queryRaw === 'function') {
+          await (tx as any).$queryRaw`SELECT id FROM orders WHERE id = ${order.id} FOR UPDATE`;
         }
-
-        if (order.communityEligibilityId) {
-          const totalQty = order.items.reduce((sum, item) => sum + item.quantity, 0);
-          if (totalQty > 0) {
-            const eligUpdated = await tx.$executeRaw`
-              UPDATE community_event_eligibilities
-              SET "soldCount" = "soldCount" + ${totalQty},
-                  "updatedAt" = NOW()
-              WHERE id = ${order.communityEligibilityId}
-                AND "isActive" = true
-                AND ("maxTickets" IS NULL OR "soldCount" + ${totalQty} <= "maxTickets")
-            `;
-            if (eligUpdated === 0) throw new LateCapacityExhaustedError();
-          }
-        }
-
-        if (order.couponId) {
-          const couponUpdated = await tx.$executeRaw`
-            UPDATE coupons
-            SET "usageCount" = "usageCount" + 1
-            WHERE id = ${order.couponId}
-              AND ("maxUsages" IS NULL OR "usageCount" + 1 <= "maxUsages")
-          `;
-          if (couponUpdated === 0) throw new LateCapacityExhaustedError();
-        }
-
-        const claim = await tx.order.updateMany({
-          where: { id: order.id, status: 'CANCELLED', cancellationReason: 'PAYMENT_TIMEOUT' },
-          data: {
-            status: 'CONFIRMED',
-            confirmedAt: new Date(),
-            cancelledAt: null,
-            cancellationReason: null,
-            razorpayPaymentId,
-          },
-        });
-        if (claim.count === 0) throw new LateCapacityExhaustedError();
+        await this.reclaimCancelledOrderInTx(tx, order, razorpayPaymentId);
       });
 
       this.firePostConfirmationEffects({
@@ -874,6 +1174,7 @@ export class OrdersService {
         userId: order.userId,
         eventId: order.eventId,
         event: order.event,
+        communityEligibilityId: order.communityEligibilityId,
         lateRecovered: true,
       });
 
@@ -1301,28 +1602,86 @@ export class OrdersService {
     return { message: 'Order hold released' };
   }
 
-  @Cron(CronExpression.EVERY_5_MINUTES)
-  async expirePendingOrders() {
-    const cutoff = new Date(Date.now() - PENDING_EXPIRY_MINUTES * 60 * 1000);
-    const expired = await this.prisma.order.findMany({
-      where: { status: 'PENDING_PAYMENT', createdAt: { lt: cutoff } },
+  getHoldMinutes(eventKind?: string | null): number {
+    if (eventKind === 'TICKETED_ONLY') {
+      const configured = Number(this.configService.get<number>('ticketing.holdMinutes'));
+      return Number.isFinite(configured) && configured >= 1 ? configured : DEFAULT_TICKETED_HOLD_MINUTES;
+    }
+    return PENDING_EXPIRY_MINUTES;
+  }
+
+  isHoldExpired(createdAt: Date, eventKind?: string | null): boolean {
+    const holdMinutes = this.getHoldMinutes(eventKind);
+    return createdAt.getTime() <= Date.now() - holdMinutes * 60 * 1000;
+  }
+
+  async releaseExpiredPendingOrder(orderId: string): Promise<boolean> {
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
       select: {
         id: true,
+        status: true,
         couponId: true,
         communityEligibilityId: true,
         items: { select: { ticketId: true, quantity: true } },
       },
     });
+    if (!order || order.status !== 'PENDING_PAYMENT') return false;
+    return this.releasePendingOrderInTx(order, 'PAYMENT_TIMEOUT');
+  }
 
-    for (const order of expired) {
-      try {
-        await this.releasePendingOrderInTx(order, 'PAYMENT_TIMEOUT');
-      } catch (err) {
-        this.logger.error(`Failed to expire order ${order.id}`, err);
+  @Cron(CronExpression.EVERY_MINUTE)
+  async expirePendingOrders() {
+    const hasTryLock = typeof (this.redisService as any).tryAcquireLock === 'function';
+    let lockToken: string | null = null;
+    if (hasTryLock) {
+      const lockRes = await this.redisService.tryAcquireLock('cron:expire_pending_orders', 50_000);
+      if (lockRes.status === 'busy') {
+        // Another instance holds the expiry sweep lock
+        return;
+      }
+      if (lockRes.status === 'acquired') {
+        lockToken = lockRes.token;
       }
     }
 
-    if (expired.length > 0) this.logger.log(`Expired ${expired.length} pending order(s)`);
+    try {
+      const hostCutoff = new Date(Date.now() - PENDING_EXPIRY_MINUTES * 60 * 1000);
+      const ticketedCutoff = new Date(
+        Date.now() - this.getHoldMinutes('TICKETED_ONLY') * 60 * 1000,
+      );
+      const expired = await this.prisma.order.findMany({
+        where: {
+          status: 'PENDING_PAYMENT',
+          OR: [
+            { createdAt: { lt: ticketedCutoff }, event: { kind: 'TICKETED_ONLY' } },
+            { createdAt: { lt: hostCutoff }, event: { kind: 'HOST_EVENT' } },
+          ],
+        },
+        orderBy: { createdAt: 'asc' },
+        take: 200,
+        select: {
+          id: true,
+          couponId: true,
+          communityEligibilityId: true,
+          items: { select: { ticketId: true, quantity: true } },
+        },
+      });
+
+      for (const order of expired) {
+        try {
+          await this.releasePendingOrderInTx(order, 'PAYMENT_TIMEOUT');
+        } catch (err) {
+          this.logger.error(`Failed to expire order ${order.id}`, err);
+        }
+      }
+
+      if (expired.length > 0) this.logger.log(`Expired ${expired.length} pending order(s)`);
+    } finally {
+      if (lockToken && typeof (this.redisService as any).releaseLock === 'function') {
+        await this.redisService.releaseLock('cron:expire_pending_orders', lockToken);
+      }
+    }
   }
 
   private async releasePendingOrderInTx(
@@ -1335,13 +1694,17 @@ export class OrdersService {
     cancellationReason: string,
   ): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
+      if (typeof (tx as any).$queryRaw === 'function') {
+        await (tx as any).$queryRaw`SELECT id FROM orders WHERE id = ${order.id} FOR UPDATE`;
+      }
+
       const updated = await tx.order.updateMany({
         where: { id: order.id, status: 'PENDING_PAYMENT' },
         data: { status: 'CANCELLED', cancelledAt: new Date(), cancellationReason },
       });
       if (updated.count === 0) return false;
 
-      for (const item of order.items) {
+      for (const item of sortItemsByTicketId(order.items)) {
         await tx.$executeRaw`
           UPDATE event_tickets
           SET "soldCount" = GREATEST("soldCount" - ${item.quantity}, 0)
@@ -1357,6 +1720,15 @@ export class OrdersService {
             SET "soldCount" = GREATEST("soldCount" - ${totalQty}, 0),
                 "updatedAt" = NOW()
             WHERE id = ${order.communityEligibilityId}
+          `;
+        }
+        for (const item of sortItemsByTicketId(order.items)) {
+          await tx.$executeRaw`
+            UPDATE community_event_ticket_caps
+            SET "soldCount" = GREATEST("soldCount" - ${item.quantity}, 0),
+                "updatedAt" = NOW()
+            WHERE "eligibilityId" = ${order.communityEligibilityId}
+              AND "ticketId" = ${item.ticketId}
           `;
         }
       }

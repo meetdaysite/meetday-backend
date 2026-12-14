@@ -269,5 +269,16 @@ describe('RefundsService', () => {
         expect.objectContaining({ actorRole: 'ATTENDEE', action: 'REFUND_INITIATED' }),
       );
     });
+
+    it('rolls back community eligibility and per-tier community cap soldCount when communityEligibilityId is present', async () => {
+      const order = makeOrder({ communityEligibilityId: 'elig-uuid' });
+      prisma.order.findUnique.mockResolvedValue(order);
+      prisma.refund.create.mockResolvedValue({ id: 'refund-1' });
+
+      await service.initiateCancellation(orderId, cancelOneItem, 'USER_CANCELLED', actorId);
+
+      // 1 item ticket rollback + 1 community eligibility rollback + 1 community tier cap rollback
+      expect(prisma.$executeRaw).toHaveBeenCalledTimes(3);
+    });
   });
 });

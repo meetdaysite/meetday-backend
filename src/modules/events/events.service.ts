@@ -12,7 +12,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
-import { EventKind, EventStatus, Prisma, Visibility } from '@prisma/client';
+import { EventKind, EventStatus, MediaType, Prisma, Visibility } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { StorageService } from '../../common/storage/storage.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -1289,10 +1289,21 @@ export class EventsService {
         latitude: true,
         longitude: true,
         status: true,
+        media: {
+          where: { type: MediaType.COVER },
+          orderBy: { order: 'asc' },
+          take: 1,
+          select: { url: true },
+        },
       },
     });
     if (!event) throw new NotFoundException('Event not found');
-    return event;
+    const coverKey = event.media?.[0]?.url ?? null;
+    const posterUrl = coverKey
+      ? await this.storageService.getPresignedDownloadUrl(coverKey).catch(() => null)
+      : null;
+    const { media: _media, ...rest } = event;
+    return { ...rest, posterUrl };
   }
 
   private getTicketingSecret(): string {
@@ -1592,6 +1603,13 @@ export class EventsService {
         isActive: true,
         maxTickets: true,
         soldCount: true,
+        ticketCaps: {
+          select: {
+            ticketId: true,
+            maxTickets: true,
+            soldCount: true,
+          },
+        },
         hostProfile: {
           select: {
             communityName: true,
@@ -1609,6 +1627,9 @@ export class EventsService {
       eligibility.maxTickets !== null
         ? Math.max(0, eligibility.maxTickets - eligibility.soldCount)
         : null;
+    const capByTicketId = new Map(
+      (eligibility.ticketCaps ?? []).map((cap) => [cap.ticketId, cap]),
+    );
 
     return {
       eventId: event.id,
@@ -1621,7 +1642,16 @@ export class EventsService {
       maxQuantityPerOrder: this.getMaxQuantityPerOrder(),
       expiresAt: new Date(payload.exp * 1000).toISOString(),
       tiers: event.tickets.map((t) => {
-        const available = Math.max(0, t.totalCapacity - t.soldCount);
+        const tierGlobalAvailable = Math.max(0, t.totalCapacity - t.soldCount);
+        const tierCap = capByTicketId.get(t.id);
+        const communityRemainingCap =
+          tierCap && tierCap.maxTickets !== null
+            ? Math.max(0, tierCap.maxTickets - tierCap.soldCount)
+            : null;
+        const available =
+          communityRemainingCap !== null
+            ? Math.min(tierGlobalAvailable, communityRemainingCap)
+            : tierGlobalAvailable;
         return {
           id: t.id,
           name: t.name,
@@ -1630,6 +1660,8 @@ export class EventsService {
           isFree: t.isFree,
           available,
           isSoldOut: available <= 0,
+          communityCap: tierCap?.maxTickets ?? null,
+          communityRemainingCap,
         };
       }),
     };
@@ -1666,6 +1698,13 @@ export class EventsService {
         maxTickets: true,
         soldCount: true,
         isActive: true,
+        ticketCaps: {
+          select: {
+            ticketId: true,
+            maxTickets: true,
+            soldCount: true,
+          },
+        },
         hostProfile: {
           select: {
             communityName: true,
@@ -1686,6 +1725,7 @@ export class EventsService {
       communityCode: eligibility.communityCode,
       maxTickets: eligibility.maxTickets,
       soldCount: eligibility.soldCount,
+      ticketCaps: eligibility.ticketCaps ?? [],
       communityName:
         eligibility.hostProfile.communityName ||
         eligibility.hostProfile.displayName ||

@@ -1,6 +1,7 @@
 import { Test } from '@nestjs/testing';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   InternalServerErrorException,
   NotFoundException,
@@ -9,7 +10,8 @@ import {
 import { createHmac } from 'crypto';
 import { PaymentsService } from './payments.service';
 import { PrismaService } from '../../prisma/prisma.service';
-import { OrdersService } from '../orders/orders.service';
+import { RedisService } from '../../common/redis/redis.service';
+import { LateCapacityExhaustedError, OrdersService } from '../orders/orders.service';
 import { ConfigService } from '@nestjs/config';
 
 // Mock Razorpay before it is imported
@@ -52,6 +54,12 @@ const mockOrders = {
   confirmOrder: jest.fn(),
   handleCapturedPaymentWebhook: jest.fn(),
   recordLatePaymentRefund: jest.fn(),
+  isHoldExpired: jest.fn().mockReturnValue(false),
+  releaseExpiredPendingOrder: jest.fn().mockResolvedValue(true),
+};
+const mockRedis = {
+  tryAcquireLock: jest.fn().mockResolvedValue({ status: 'acquired', token: 'lock-tok' }),
+  releaseLock: jest.fn().mockResolvedValue(undefined),
 };
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
@@ -87,8 +95,12 @@ describe('PaymentsService', () => {
         { provide: PrismaService, useValue: prisma },
         { provide: ConfigService, useValue: mockConfig },
         { provide: OrdersService, useValue: mockOrders },
+        { provide: RedisService, useValue: mockRedis },
       ],
     }).compile();
+
+    mockOrders.isHoldExpired.mockReturnValue(false);
+    mockRedis.tryAcquireLock.mockResolvedValue({ status: 'acquired', token: 'lock-tok' });
 
     service = module.get(PaymentsService);
   });
@@ -446,6 +458,107 @@ describe('PaymentsService', () => {
       // Standard USER role succeeds for HOST_EVENT
       const initOk = await service.initiatePayment(userId, { orderId }, ['USER']);
       expect(initOk.razorpayOrderId).toBe(rzpOrderId);
+    });
+  });
+
+  describe('Prefill, hold expiry, and late verify race auto-refund', () => {
+    it('returns server-authoritative prefill and attaches notes when creating Razorpay order', async () => {
+      prisma.order.findUnique.mockResolvedValue({
+        id: orderId,
+        userId,
+        eventId: 'ev-1',
+        bookingId: 'MDAY-1111-2222',
+        status: 'PENDING_PAYMENT',
+        totalAmount: '750',
+        buyerPhone: '+91 9876543210',
+        razorpayOrderId: null,
+        createdAt: new Date(),
+        user: { email: 'buyer@meetday.app', firstName: 'Riya', lastName: 'Sen', phone: null },
+        event: { kind: 'TICKETED_ONLY', title: 'Community Fest' },
+        items: [{ attendees: [{ fullName: 'Riya Buyer' }] }],
+      });
+      mockRazorpayCreate.mockResolvedValue({ id: 'order_prefill_1' });
+      prisma.order.update.mockResolvedValue({});
+
+      const result = await service.initiatePayment(userId, { orderId });
+
+      expect(mockRazorpayCreate).toHaveBeenCalledWith({
+        amount: 75000,
+        currency: 'INR',
+        receipt: orderId,
+        notes: {
+          bookingId: 'MDAY-1111-2222',
+          eventId: 'ev-1',
+          buyerEmail: 'buyer@meetday.app',
+        },
+      });
+      expect(result.prefill).toEqual({
+        name: 'Riya Buyer',
+        email: 'buyer@meetday.app',
+        contact: '+91 9876543210',
+      });
+    });
+
+    it('releases and rejects an already-expired PENDING_PAYMENT hold inside initiatePayment()', async () => {
+      prisma.order.findUnique.mockResolvedValue({
+        id: orderId,
+        userId,
+        status: 'PENDING_PAYMENT',
+        totalAmount: '500',
+        razorpayOrderId: null,
+        createdAt: new Date(Date.now() - 20 * 60_000),
+        event: { kind: 'TICKETED_ONLY' },
+      });
+      mockOrders.isHoldExpired.mockReturnValue(true);
+
+      await expect(service.initiatePayment(userId, { orderId })).rejects.toThrow(BadRequestException);
+      expect(mockOrders.releaseExpiredPendingOrder).toHaveBeenCalledWith(orderId);
+      expect(mockRazorpayCreate).not.toHaveBeenCalled();
+    });
+
+    it('auto-refunds and throws ConflictException when verifyPayment hits LateCapacityExhaustedError', async () => {
+      prisma.order.findUnique.mockResolvedValue({
+        id: orderId,
+        userId,
+        razorpayOrderId: rzpOrderId,
+        status: 'CANCELLED',
+        razorpayPaymentId: null,
+        event: { kind: 'TICKETED_ONLY' },
+      });
+      mockOrders.confirmOrder.mockRejectedValue(
+        new LateCapacityExhaustedError({
+          orderId,
+          userId,
+          amountPaise: 50000,
+          eventTitle: 'Concert',
+        }),
+      );
+      prisma.refund.findFirst.mockResolvedValue(null);
+      mockRazorpayRefund.mockResolvedValue({ id: 'rfnd_sync_race' });
+
+      await expect(
+        service.verifyPayment(userId, {
+          razorpayOrderId: rzpOrderId,
+          razorpayPaymentId: rzpPaymentId,
+          razorpaySignature: makeRzpSignature(rzpOrderId, rzpPaymentId),
+          internalOrderId: orderId,
+        }),
+      ).rejects.toThrow(ConflictException);
+
+      expect(mockRazorpayRefund).toHaveBeenCalledWith(rzpPaymentId, {
+        amount: 50000,
+        speed: 'optimum',
+        notes: { reason: 'LATE_PAYMENT_CAPACITY_EXHAUSTED', orderId },
+      });
+      expect(mockOrders.recordLatePaymentRefund).toHaveBeenCalledWith({
+        orderId,
+        userId,
+        razorpayPaymentId: rzpPaymentId,
+        amountPaise: 50000,
+        eventTitle: 'Concert',
+        razorpayRefundId: 'rfnd_sync_race',
+      });
+      expect(mockRedis.releaseLock).toHaveBeenCalledWith(`late_refund:${rzpPaymentId}`, 'lock-tok');
     });
   });
 });

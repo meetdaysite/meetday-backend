@@ -91,6 +91,7 @@ export const envSchema = z.object({
   COMMUNITY_TICKETING_SECRET: z.string().min(32).optional(),
   TICKETED_MAX_QTY_PER_ORDER: z.coerce.number().int().min(1).max(50).default(10),
   TICKETED_GST_MODE: z.enum(['INCLUSIVE', 'ADD']).default('INCLUSIVE'),
+  TICKETED_HOLD_MINUTES: z.coerce.number().int().min(1).max(60).default(10),
 });
 
 export type Env = z.infer<typeof envSchema>;

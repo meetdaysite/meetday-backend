@@ -44,6 +44,7 @@ function makePrisma() {
     hostFeePromoUsage: { findFirst: jest.fn().mockResolvedValue(null) },
     hostFeePromo: { findFirst: jest.fn().mockResolvedValue(null) },
     communityEventEligibility: { findUnique: jest.fn() },
+    communityEventTicketCap: { findUnique: jest.fn().mockResolvedValue(null) },
   };
   prisma.$executeRaw = jest.fn().mockResolvedValue(1);
   prisma.$transaction = jest.fn().mockImplementation(async (fn: any) => fn(prisma));
@@ -347,8 +348,11 @@ describe('OrdersService', () => {
 
     it('confirms the order and returns success message', async () => {
       const result = await service.mockConfirm(orderId, userId);
-      expect(prisma.order.update).toHaveBeenCalledWith(
-        expect.objectContaining({ data: expect.objectContaining({ status: 'CONFIRMED' }) }),
+      expect(prisma.order.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: orderId, status: 'PENDING_PAYMENT' },
+          data: expect.objectContaining({ status: 'CONFIRMED' }),
+        }),
       );
       expect(result).toEqual({ message: 'Order confirmed' });
     });
@@ -725,6 +729,36 @@ describe('OrdersService', () => {
       ).rejects.toThrow(ConflictException);
     });
 
+    it('enforces per-tier community cap (community_event_ticket_caps) on createOrder()', async () => {
+      mockEventsService.assertCommunityAccessForOrder.mockResolvedValue({
+        ...eligibilityCtx,
+        maxTickets: null,
+        soldCount: 2,
+      });
+      prisma.$executeRaw
+        .mockResolvedValueOnce(1) // event_tickets UPDATE succeeds
+        .mockResolvedValueOnce(1) // community_event_eligibilities UPDATE succeeds
+        .mockResolvedValueOnce(0); // community_event_ticket_caps UPDATE fails
+      prisma.communityEventTicketCap.findUnique.mockResolvedValue({
+        maxTickets: 3,
+        soldCount: 2,
+      });
+
+      await expect(
+        ticketedService.createOrder(
+          userId,
+          {
+            eventId,
+            items: [{ ticketId, quantity: 2 }],
+            buyerName: 'Riya Sen',
+            buyerPhone: '9876543210',
+          },
+          'valid-token',
+          true,
+        ),
+      ).rejects.toThrow(ConflictException);
+    });
+
     it('validates (community, coupon) pairing and throws "coupon not eligible" for unlinked coupons', async () => {
       prisma.coupon.findUnique.mockResolvedValue({
         id: 'coup-1',
@@ -814,8 +848,8 @@ describe('OrdersService', () => {
           cancellationReason: 'PAYMENT_TIMEOUT',
         }),
       });
-      // tier decrement + community decrement + coupon decrement = 3 raw SQL updates
-      expect(prisma.$executeRaw).toHaveBeenCalledTimes(3);
+      // tier decrement + community eligibility decrement + community tier cap decrement + coupon decrement = 4 raw SQL updates
+      expect(prisma.$executeRaw).toHaveBeenCalledTimes(4);
     });
 
     it('skips host side effects and queues idempotent ticket-confirmation mail on confirmOrder() for TICKETED_ONLY', async () => {
@@ -913,6 +947,21 @@ describe('OrdersService', () => {
       prisma.$executeRaw.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
       const exhausted = await ticketedService.handleCapturedPaymentWebhook('rzp_o1', 'rzp_p2');
       expect(exhausted).toEqual({
+        outcome: 'late_no_capacity',
+        orderId,
+        userId,
+        amountPaise: 50000,
+        eventTitle: 'Concert',
+      });
+
+      // Now simulate exhausted per-tier community cap during late recovery
+      prisma.$executeRaw
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(0);
+      prisma.communityEventTicketCap.findUnique.mockResolvedValueOnce({ maxTickets: 1 });
+      const tierCapExhausted = await ticketedService.handleCapturedPaymentWebhook('rzp_o1', 'rzp_p3');
+      expect(tierCapExhausted).toEqual({
         outcome: 'late_no_capacity',
         orderId,
         userId,
@@ -1214,6 +1263,242 @@ describe('OrdersService', () => {
       // Missing order rejected with 404 on resendTicketEmail
       prisma.order.findUnique.mockResolvedValueOnce(null);
       await expect(service.resendTicketEmail(orderId, userId)).rejects.toThrow(NotFoundException);
+    });
+  });
+
+  describe('Concurrency, hold release, and buyer/community emails', () => {
+    it('sorts items canonically by ticketId ASC before locking rows in createOrder()', async () => {
+      prisma.user.findUnique.mockResolvedValue(buyer);
+      prisma.event.findUnique.mockResolvedValue({
+        id: eventId,
+        kind: 'HOST_EVENT',
+        status: 'PUBLISHED',
+        eventDate: new Date(Date.now() + 86400_000),
+        endDate: null,
+        platformFeeWaived: true,
+        hostProfile: { id: 'h-1', approvalStatus: 'APPROVED', subscriptions: [] },
+      });
+      prisma.eventTicket.findMany.mockResolvedValue([
+        { id: 'ticket-z', eventId, name: 'VIP', price: '1000', isFree: false, totalCapacity: 50, soldCount: 0, maxPerPerson: null, saleStartDate: null, saleEndDate: null },
+        { id: 'ticket-a', eventId, name: 'GA', price: '500', isFree: false, totalCapacity: 50, soldCount: 0, maxPerPerson: null, saleStartDate: null, saleEndDate: null },
+      ]);
+      prisma.order.findUnique.mockResolvedValue(null);
+      prisma.order.create.mockImplementation(async ({ data }: any) => ({ id: orderId, ...data }));
+      (prisma as any).$queryRaw = jest.fn().mockResolvedValue([]);
+
+      await service.createOrder(userId, {
+        eventId,
+        items: [
+          {
+            ticketId: 'ticket-z',
+            quantity: 1,
+          },
+          {
+            ticketId: 'ticket-a',
+            quantity: 1,
+          },
+        ],
+      });
+
+      const firstUpdateValues = prisma.$executeRaw.mock.calls[0].slice(1);
+      const secondUpdateValues = prisma.$executeRaw.mock.calls[1].slice(1);
+      // Canonical ascending order: ticket-a locked BEFORE ticket-z regardless of payload order
+      expect(firstUpdateValues).toContain('ticket-a');
+      expect(secondUpdateValues).toContain('ticket-z');
+      expect((prisma as any).$queryRaw).toHaveBeenCalledTimes(2);
+    });
+
+    it('confirmOrder() handles duplicate confirmation idempotently without re-firing emails', async () => {
+      prisma.order.findUnique.mockResolvedValue({
+        id: orderId,
+        userId,
+        eventId,
+        status: 'CONFIRMED',
+        totalAmount: 500,
+        couponId: null,
+        communityEligibilityId: 'elig-uuid',
+        cancellationReason: null,
+        razorpayPaymentId: 'pay_same',
+        event: { kind: 'TICKETED_ONLY', status: 'PUBLISHED', title: 'Concert', hostProfile: null },
+        items: [{ ticketId, quantity: 1, ticket: { name: 'GA', saleStartDate: null, saleEndDate: null } }],
+      });
+
+      const res = await service.confirmOrder(orderId, userId, 'pay_same');
+      expect(res).toEqual({ message: 'Order confirmed' });
+      expect(prisma.order.updateMany).not.toHaveBeenCalled();
+      expect(mockMailQueue.add).not.toHaveBeenCalled();
+    });
+
+    it('confirmOrder() throws LateCapacityExhaustedError when cancelled hold loses race on confirm', async () => {
+      prisma.order.findUnique.mockResolvedValue({
+        id: orderId,
+        userId,
+        eventId,
+        status: 'CANCELLED',
+        totalAmount: 800,
+        couponId: null,
+        communityEligibilityId: 'elig-uuid',
+        cancellationReason: 'USER_CANCELLED_PENDING',
+        razorpayPaymentId: null,
+        event: { kind: 'TICKETED_ONLY', status: 'PUBLISHED', title: 'Concert', hostProfile: null },
+        items: [{ ticketId, quantity: 2, ticket: { name: 'GA', saleStartDate: null, saleEndDate: null } }],
+      });
+      prisma.$executeRaw.mockResolvedValueOnce(0); // last seat already taken by another buyer
+
+      await expect(service.confirmOrder(orderId, userId, 'pay_late')).rejects.toThrow(
+        'Insufficient capacity for late payment confirmation',
+      );
+      expect(mockMailQueue.add).not.toHaveBeenCalled();
+    });
+
+    it('expirePendingOrders() skips sweep when another instance holds Redis lock', async () => {
+      const busyRedis = {
+        ...mockRedis,
+        tryAcquireLock: jest.fn().mockResolvedValue({ status: 'busy' }),
+        releaseLock: jest.fn(),
+      };
+      const module = await Test.createTestingModule({
+        providers: [
+          OrdersService,
+          { provide: PrismaService, useValue: prisma },
+          { provide: NotificationsService, useValue: mockNotifications },
+          { provide: ConfigService, useValue: mockConfig },
+          { provide: getQueueToken('mail'), useValue: mockMailQueue },
+          { provide: AuditLogService, useValue: mockAuditLog },
+          { provide: EventsVibeService, useValue: mockVibeService },
+          { provide: CommunityMembersService, useValue: mockCommunityMembers },
+          { provide: RedisService, useValue: busyRedis },
+          { provide: RefundsService, useValue: mockRefunds },
+          { provide: TicketPdfService, useValue: mockTicketPdf },
+          { provide: InvoicePdfService, useValue: mockInvoicePdf },
+        ],
+      }).compile();
+
+      const svc = module.get(OrdersService);
+      await svc.expirePendingOrders();
+      expect(prisma.order.findMany).not.toHaveBeenCalled();
+    });
+
+    it('OrderMailProcessor.handleCommunityTicketSale emails community organizer summary idempotently without payment receipts or QRs', async () => {
+      const mockMail = {
+        sendTicketConfirmation: jest.fn(),
+        sendTicketedOrderConfirmation: jest.fn().mockResolvedValue(undefined),
+        sendCommunityTicketSaleNotification: jest.fn().mockResolvedValue(undefined),
+      } as unknown as MailService;
+      const mockTickPdf = {
+        loadCommunitySaleEmailData: jest.fn().mockResolvedValue({
+          orderId,
+          bookingId: 'MDAY-7777-8888',
+          organizerEmail: 'community@alpha.org',
+          organizerFirstName: 'Aarav',
+          communityName: 'Alpha Runners',
+          eventTitle: 'Sunday Run & Brunch',
+          eventDate: 'Sun, 20 Dec 2026',
+          startTime: '07:00',
+          endTime: '11:00',
+          venueName: 'Cubbon Park',
+          city: 'Bengaluru',
+          buyerName: 'Riya Sen',
+          totalTicketsOrdered: 3,
+          tierBreakdown: [
+            { name: 'VIP', quantity: 2 },
+            { name: 'Standard', quantity: 1 },
+          ],
+          couponCode: 'ALPHA10',
+          communityAllocation: { maxTickets: 50, soldCount: 23, remaining: 27 },
+          eventTierRemaining: [
+            { name: 'VIP', totalCapacity: 30, soldCount: 12, remaining: 18 },
+            { name: 'Standard', totalCapacity: 70, soldCount: 21, remaining: 49 },
+          ],
+        }),
+      } as unknown as TicketPdfService;
+
+      const localPrisma = makePrisma();
+      localPrisma.order.findUnique.mockResolvedValue({
+        id: orderId,
+        status: 'CONFIRMED',
+        communityEligibilityId: 'elig-uuid',
+        communityEmailSentAt: null,
+        event: { kind: 'TICKETED_ONLY' },
+      });
+      localPrisma.order.updateMany
+        .mockResolvedValueOnce({ count: 1 })
+        .mockResolvedValueOnce({ count: 0 });
+
+      const processor = new OrderMailProcessor(
+        localPrisma,
+        mockMail,
+        mockTickPdf,
+        mockInvoicePdf as any,
+      );
+
+      await processor.handleCommunityTicketSale({ data: { orderId } } as any);
+      await processor.handleCommunityTicketSale({ data: { orderId } } as any);
+
+      expect(mockMail.sendCommunityTicketSaleNotification).toHaveBeenCalledTimes(1);
+      expect(mockMail.sendCommunityTicketSaleNotification).toHaveBeenCalledWith({
+        to: 'community@alpha.org',
+        content: expect.objectContaining({
+          communityName: 'Alpha Runners',
+          buyerName: 'Riya Sen',
+          totalTicketsOrdered: 3,
+          bookingId: 'MDAY-7777-8888',
+          communityAllocation: { maxTickets: 50, soldCount: 23, remaining: 27 },
+        }),
+      });
+    });
+
+    it('MailService.buildTicketedOrderEmailPayload renders buyer payment receipt details & buildCommunityTicketSaleEmailPayload renders remaining counts without QRs', () => {
+      const mailSvc = new MailService(mockConfig as any, {} as any);
+      const buyerBuilt = mailSvc.buildTicketedOrderEmailPayload({
+        to: 'buyer@example.com',
+        content: {
+          eventTitle: 'Indie Fest',
+          eventDate: 'Sat, 19 Dec 2026',
+          bookingId: 'MDAY-1234-5678',
+          buyerName: 'Riya Sen',
+          buyerEmail: 'buyer@example.com',
+          subtotal: 1000,
+          discountAmount: 100,
+          couponCode: 'ALPHA10',
+          taxAmount: 0,
+          totalAmount: 900,
+          razorpayPaymentId: 'pay_live_999',
+          confirmedAt: '13 Dec 2026, 9:30 pm',
+          tierSummary: [{ name: 'Gold', quantity: 2, unitPrice: 500 }],
+          tickets: [{ fullName: 'Riya Sen', ticketName: 'Gold', cid: 'qr-1' }],
+        },
+        inlineQrs: [{ cid: 'qr-1', buffer: Buffer.from('img1') }],
+      });
+
+      expect(buyerBuilt.to).toBe('buyer@example.com');
+      expect(buyerBuilt.subject).toContain('Payment & Ticket Confirmation');
+      expect(buyerBuilt.html).toContain('pay_live_999');
+      expect(buyerBuilt.html).toContain('buyer@example.com');
+      expect(buyerBuilt.html).toContain('ALPHA10');
+
+      const communityBuilt = mailSvc.buildCommunityTicketSaleEmailPayload({
+        to: 'community@alpha.org',
+        content: {
+          communityName: 'Alpha Runners',
+          eventTitle: 'Indie Fest',
+          eventDate: 'Sat, 19 Dec 2026',
+          bookingId: 'MDAY-1234-5678',
+          buyerName: 'Riya Sen',
+          totalTicketsOrdered: 2,
+          tierBreakdown: [{ name: 'Gold', quantity: 2 }],
+          couponCode: 'ALPHA10',
+          communityAllocation: { maxTickets: 20, soldCount: 5, remaining: 15 },
+          eventTierRemaining: [{ name: 'Gold', totalCapacity: 50, soldCount: 12, remaining: 38 }],
+        },
+      });
+
+      expect(communityBuilt.to).toBe('community@alpha.org');
+      expect(communityBuilt.html).toContain('Riya Sen');
+      expect(communityBuilt.html).toContain('15');
+      expect(communityBuilt.html).toContain('38 left');
+      expect(communityBuilt.html).not.toContain('pay_live_999');
+      expect(communityBuilt.html).not.toContain('cid:');
     });
   });
 });

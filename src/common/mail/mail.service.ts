@@ -21,6 +21,10 @@ import {
   ticketedOrderConfirmationTemplate,
   type TicketedConfirmationEmailContent,
 } from './templates/ticket-confirmation.template';
+import {
+  communityTicketSaleTemplate,
+  type CommunityTicketSaleEmailContent,
+} from './templates/community-ticket-sale.template';
 import { newHostSignupTemplate } from './templates/new-host-signup.template';
 import { newBrandSignupTemplate } from './templates/new-brand-signup.template';
 import { sponsorshipSubmittedTemplate } from './templates/sponsorship-submitted.template';
@@ -120,7 +124,7 @@ export class MailService {
     return {
       from: this.from,
       to: params.to,
-      subject: `Your tickets for ${params.content.eventTitle} — Meetday`,
+      subject: `Payment & Ticket Confirmation for ${params.content.eventTitle} — Meetday`,
       html: ticketedOrderConfirmationTemplate(params.content),
       attachments,
     };
@@ -139,6 +143,31 @@ export class MailService {
       throw new Error(`Email send failed: ${error.message}`);
     }
     this.logger.log(`Ticketed confirmation email sent to ${params.to}`);
+  }
+
+  buildCommunityTicketSaleEmailPayload(params: {
+    to: string;
+    content: CommunityTicketSaleEmailContent;
+  }) {
+    return {
+      from: this.from,
+      to: params.to,
+      subject: `New Ticket Order (${params.content.totalTicketsOrdered}) for ${params.content.eventTitle} — Meetday`,
+      html: communityTicketSaleTemplate(params.content),
+    };
+  }
+
+  async sendCommunityTicketSaleNotification(params: {
+    to: string;
+    content: CommunityTicketSaleEmailContent;
+  }): Promise<void> {
+    const payload = this.buildCommunityTicketSaleEmailPayload(params);
+    const { error } = await this.resend.emails.send(payload);
+    if (error) {
+      this.logger.error(`Failed to send community sale summary to ${params.to}: ${error.message}`);
+      throw new Error(`Community notification email failed: ${error.message}`);
+    }
+    this.logger.log(`Community sale summary sent to ${params.to}`);
   }
 
   async sendKycFailed(to: string, hostName: string, reason: string | null): Promise<void> {

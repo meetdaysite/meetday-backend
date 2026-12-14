@@ -119,6 +119,15 @@ export class CreateAdminEventDto {
   @ValidateNested({ each: true })
   @Type(() => CreateAdminEventTicketDto)
   tickets: CreateAdminEventTicketDto[];
+
+  @ApiPropertyOptional({
+    example: 'events/ticketed-pre/cover/uuid.jpg',
+    description: 'Optional GCS object key returned by POST /storage/upload-url (EVENT_MEDIA COVER)',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  posterKey?: string;
 }
 
 export class UpdateAdminEventTicketDto extends CreateAdminEventTicketDto {
@@ -215,4 +224,15 @@ export class UpdateAdminEventDto {
   @ValidateNested({ each: true })
   @Type(() => UpdateAdminEventTicketDto)
   tickets?: UpdateAdminEventTicketDto[];
+
+  @ApiPropertyOptional({
+    nullable: true,
+    example: 'events/event-uuid/cover/uuid.jpg',
+    description: 'GCS object key for cover poster; pass null to remove poster or omit to leave unchanged',
+  })
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsString()
+  @MaxLength(500)
+  posterKey?: string | null;
 }
