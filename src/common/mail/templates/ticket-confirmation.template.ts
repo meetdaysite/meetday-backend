@@ -40,6 +40,7 @@ export interface TicketedConfirmationEmailContent {
   subtotal?: number;
   discountAmount?: number;
   couponCode?: string | null;
+  platformFee?: number;
   taxAmount?: number;
   totalAmount: number;
   razorpayPaymentId?: string | null;
@@ -61,9 +62,11 @@ export function ticketedOrderConfirmationTemplate(data: TicketedConfirmationEmai
   const venueText = [data.venueName, data.city].filter(Boolean).join(', ');
   const amountText = data.totalAmount === 0 ? 'Free' : formatInr(data.totalAmount);
   const hasDiscount = typeof data.discountAmount === 'number' && data.discountAmount > 0;
+  const hasPlatformFee = typeof data.platformFee === 'number' && data.platformFee > 0;
   const hasTax = typeof data.taxAmount === 'number' && data.taxAmount > 0;
   const showBreakdownRows =
-    typeof data.subtotal === 'number' && (hasDiscount || hasTax || data.subtotal !== data.totalAmount);
+    typeof data.subtotal === 'number' &&
+    (hasDiscount || hasPlatformFee || hasTax || data.subtotal !== data.totalAmount);
 
   const tierRows = data.tierSummary
     .map(
@@ -80,7 +83,7 @@ export function ticketedOrderConfirmationTemplate(data: TicketedConfirmationEmai
   const breakdownRows = showBreakdownRows
     ? `
       <tr>
-        <td style="padding:4px 0;color:#4b5563;font-size:12px;">Subtotal</td>
+        <td style="padding:4px 0;color:#4b5563;font-size:12px;">Base Price</td>
         <td style="padding:4px 0;color:#4b5563;font-size:12px;text-align:right;">${formatInr(data.subtotal!)}</td>
       </tr>
       ${
@@ -92,9 +95,17 @@ export function ticketedOrderConfirmationTemplate(data: TicketedConfirmationEmai
           : ''
       }
       ${
+        hasPlatformFee
+          ? `<tr>
+              <td style="padding:4px 0;color:#4b5563;font-size:12px;">Processing Fee (5%)</td>
+              <td style="padding:4px 0;color:#4b5563;font-size:12px;text-align:right;">${formatInr(data.platformFee!)}</td>
+            </tr>`
+          : ''
+      }
+      ${
         hasTax
           ? `<tr>
-              <td style="padding:4px 0;color:#4b5563;font-size:12px;">Taxes / GST</td>
+              <td style="padding:4px 0;color:#4b5563;font-size:12px;">GST (18%)</td>
               <td style="padding:4px 0;color:#4b5563;font-size:12px;text-align:right;">${formatInr(data.taxAmount!)}</td>
             </tr>`
           : ''

@@ -46,6 +46,36 @@ const PENDING_EXPIRY_MINUTES = 15;
 const DEFAULT_TICKETED_HOLD_MINUTES = 10;
 const RESEND_EMAIL_COOLDOWN_SECONDS = 60;
 const ORDER_IDEM_TTL_SECONDS = 120;
+const TICKETED_PROCESSING_FEE_RATE = 0.05;
+const TICKETED_GST_RATE = 0.18;
+
+/**
+ * Authoritative server-side breakdown for TICKETED_ONLY orders:
+ * - Discount deducts from the ticket base price (subtotal).
+ * - If paid base price becomes 0 (free tickets or 100% coupon), processing fee & GST waive to 0.
+ * - Otherwise, 5% processing fee and 18% GST apply on the pre-discount paid ticket base price.
+ */
+function computeTicketedOrderPricing(
+  subtotal: number,
+  paidSubtotal: number,
+  discountAmount: number,
+): {
+  netSubtotal: number;
+  paidNetSubtotal: number;
+  platformFee: number;
+  taxAmount: number;
+  totalAmount: number;
+} {
+  const netSubtotal = Math.max(0, Math.round((subtotal - discountAmount) * 100) / 100);
+  const paidNetSubtotal = Math.max(0, Math.round((paidSubtotal - discountAmount) * 100) / 100);
+  if (paidSubtotal <= 0 || paidNetSubtotal <= 0) {
+    return { netSubtotal: 0, paidNetSubtotal: 0, platformFee: 0, taxAmount: 0, totalAmount: 0 };
+  }
+  const platformFee = Math.round(paidSubtotal * TICKETED_PROCESSING_FEE_RATE * 100) / 100;
+  const taxAmount = Math.round(paidSubtotal * TICKETED_GST_RATE * 100) / 100;
+  const totalAmount = Math.round((netSubtotal + platformFee + taxAmount) * 100) / 100;
+  return { netSubtotal, paidNetSubtotal, platformFee, taxAmount, totalAmount };
+}
 
 export interface LateCapacityFailureContext {
   orderId: string;
@@ -554,20 +584,28 @@ export class OrdersService {
             ? null
             : await this.resolveHostFeePromoInTx(tx, event.hostProfile.id, dto.eventId);
 
+        let finalNetSubtotal = netSubtotal;
         let platformFee = isTicketedOnly ? 0 : Math.round(paidNetSubtotal * feeRate * 100) / 100;
-        if (promo) {
-          if (promo.discountType === 'PERCENTAGE') {
-            platformFee = Math.round(platformFee * (1 - promo.discountValue / 100) * 100) / 100;
-          } else {
-            platformFee = Math.round(Math.max(0, platformFee - promo.discountValue) * 100) / 100;
+        let taxAmount = 0;
+        let totalAmount = 0;
+
+        if (isTicketedOnly) {
+          const pricing = computeTicketedOrderPricing(subtotal, paidSubtotal, discountAmount);
+          finalNetSubtotal = pricing.netSubtotal;
+          platformFee = pricing.platformFee;
+          taxAmount = pricing.taxAmount;
+          totalAmount = pricing.totalAmount;
+        } else {
+          if (promo) {
+            if (promo.discountType === 'PERCENTAGE') {
+              platformFee = Math.round(platformFee * (1 - promo.discountValue / 100) * 100) / 100;
+            } else {
+              platformFee = Math.round(Math.max(0, platformFee - promo.discountValue) * 100) / 100;
+            }
           }
+          taxAmount = Math.round((paidNetSubtotal + platformFee) * gstRate * 100) / 100;
+          totalAmount = Math.round((netSubtotal + platformFee + taxAmount) * 100) / 100;
         }
-        const taxAmount = isTicketedOnly
-          ? ticketedGstMode === 'ADD'
-            ? Math.round(paidNetSubtotal * gstRate * 100) / 100
-            : 0
-          : Math.round((paidNetSubtotal + platformFee) * gstRate * 100) / 100;
-        const totalAmount = Math.round((netSubtotal + platformFee + taxAmount) * 100) / 100;
 
         return tx.order.create({
           data: {
@@ -578,7 +616,7 @@ export class OrdersService {
             buyerPhone: resolvedBuyerPhone,
             subtotal,
             discountAmount,
-            netSubtotal,
+            netSubtotal: finalNetSubtotal,
             platformFee,
             taxAmount,
             totalAmount,
@@ -756,14 +794,11 @@ export class OrdersService {
       discountAmount = validated.discountAmount;
     }
 
-    const netSubtotal = Math.round((subtotal - discountAmount) * 100) / 100;
-    const paidNetSubtotal = Math.max(0, Math.round((paidSubtotal - discountAmount) * 100) / 100);
-    const gstMode = this.getTicketedGstMode();
-    const gstRate = gstMode === 'ADD' ? await this.getGstRate() : 0;
-    const platformFee = 0;
-    const taxAmount =
-      gstMode === 'ADD' ? Math.round(paidNetSubtotal * gstRate * 100) / 100 : 0;
-    const totalAmount = Math.round((netSubtotal + taxAmount) * 100) / 100;
+    const { netSubtotal, platformFee, taxAmount, totalAmount } = computeTicketedOrderPricing(
+      subtotal,
+      paidSubtotal,
+      discountAmount,
+    );
 
     return {
       valid: true,
@@ -776,7 +811,7 @@ export class OrdersService {
       platformFee,
       taxAmount,
       totalAmount,
-      gstMode,
+      gstMode: 'ADD',
     };
   }
 

@@ -97,6 +97,7 @@ export class OrderMailProcessor {
             subtotal: ticketedData.subtotal,
             discountAmount: ticketedData.discountAmount,
             couponCode: ticketedData.couponCode,
+            platformFee: ticketedData.platformFee,
             taxAmount: ticketedData.taxAmount,
             totalAmount: ticketedData.totalAmount,
             razorpayPaymentId: ticketedData.razorpayPaymentId,

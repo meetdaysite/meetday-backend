@@ -3,9 +3,9 @@ import * as QRCode from 'qrcode';
 import { PrismaService } from '../../prisma/prisma.service';
 import { StorageService } from '../../common/storage/storage.service';
 import { escapeHtml, renderHtmlToPdf, renderHtmlsToPdfs } from './pdf-render.util';
-import { MEETDAY_LOGO_DATA_URI } from '../../common/assets/meetday-logo.base64';
+import { MEETDAY_FULL_LOGO_DATA_URI } from '../../common/assets/meetday-full-logo.base64';
 
-const TICKET_SIZE = { width: '800px', height: '360px' };
+const TICKET_SIZE = { width: '430px', height: '800px' };
 
 interface RenderAttendee {
   fullName: string;
@@ -16,14 +16,24 @@ interface RenderAttendee {
   isLead: boolean;
 }
 
+interface TicketDateStamp {
+  monthLabel: string;
+  dayLabel: string;
+  weekdayLabel: string;
+  yearLabel: string;
+}
+
 interface TicketRenderData {
   bookingId: string;
   eventTitle: string;
   eventDate: string;
   startTime: string;
+  endTime: string;
   venue: string;
   categoryTag: string;
+  communityName: string | null;
   coverBase64: string;
+  dateStamp: TicketDateStamp;
   bookerEmail: string | null;
   attendees: RenderAttendee[];
 }
@@ -52,6 +62,7 @@ export interface TicketedEmailData {
   subtotal: number;
   discountAmount: number;
   couponCode: string | null;
+  platformFee: number;
   taxAmount: number;
   totalAmount: number;
   razorpayPaymentId: string | null;
@@ -97,9 +108,9 @@ export interface CommunitySaleEmailData {
 
 export async function generateTicketQrDataUrl(ticketCode: string): Promise<string> {
   return QRCode.toDataURL(ticketCode, {
-    width: 200,
-    margin: 1,
-    color: { dark: '#c0392b', light: '#ffffff' },
+    width: 240,
+    margin: 2,
+    color: { dark: '#111111', light: '#ffffff' },
   });
 }
 
@@ -228,9 +239,12 @@ export class TicketPdfService {
       eventTitle: data.eventTitle,
       eventDate: data.eventDate,
       startTime: data.startTime,
+      endTime: data.endTime,
       venue: data.venue,
       categoryTag: data.categoryTag,
+      communityName: data.communityName,
       coverBase64: data.coverBase64,
+      dateStamp: data.dateStamp,
       attendees,
     });
   }
@@ -240,16 +254,25 @@ export class TicketPdfService {
       where: { id: orderId },
       include: {
         user: { select: { email: true } },
+        communityEligibility: {
+          select: {
+            hostProfile: {
+              select: { communityName: true, displayName: true },
+            },
+          },
+        },
         event: {
           select: {
             title: true,
             eventDate: true,
             startTime: true,
+            endTime: true,
             venueName: true,
             city: true,
             category: { select: { name: true } },
             media: {
               where: { type: 'COVER' },
+              orderBy: { order: 'asc' },
               select: { url: true },
               take: 1,
             },
@@ -275,9 +298,11 @@ export class TicketPdfService {
       try {
         const signedUrl = await this.storageService.getPresignedDownloadUrl(coverKey);
         const res = await fetch(signedUrl);
-        const buf = Buffer.from(await res.arrayBuffer());
-        const mime = res.headers.get('content-type') ?? 'image/jpeg';
-        coverBase64 = `data:${mime};base64,${buf.toString('base64')}`;
+        if (res.ok) {
+          const buf = Buffer.from(await res.arrayBuffer());
+          const mime = res.headers.get('content-type') ?? 'image/jpeg';
+          coverBase64 = `data:${mime};base64,${buf.toString('base64')}`;
+        }
       } catch (err) {
         this.logger.warn(`Could not fetch cover image for order ${orderId}: ${(err as Error).message}`);
       }
@@ -296,22 +321,42 @@ export class TicketPdfService {
       ),
     );
 
-    const eventDate = order.event.eventDate
-      ? new Date(order.event.eventDate).toLocaleDateString('en-IN', {
-          day: 'numeric',
-          month: 'long',
-          year: 'numeric',
-        })
-      : '';
+    const parsedDate = order.event.eventDate ? new Date(order.event.eventDate) : null;
+    const eventDate =
+      parsedDate && !Number.isNaN(parsedDate.getTime())
+        ? parsedDate.toLocaleDateString('en-IN', {
+            weekday: 'short',
+            day: 'numeric',
+            month: 'short',
+            year: 'numeric',
+          })
+        : '';
+    const dateStamp: TicketDateStamp =
+      parsedDate && !Number.isNaN(parsedDate.getTime())
+        ? {
+            monthLabel: parsedDate.toLocaleDateString('en-IN', { month: 'short' }).toUpperCase(),
+            dayLabel: String(parsedDate.getDate()).padStart(2, '0'),
+            weekdayLabel: parsedDate.toLocaleDateString('en-IN', { weekday: 'long' }).toUpperCase(),
+            yearLabel: String(parsedDate.getFullYear()),
+          }
+        : { monthLabel: 'EVENT', dayLabel: '--', weekdayLabel: '', yearLabel: '' };
+
+    const communityName =
+      order.communityEligibility?.hostProfile?.communityName?.trim() ||
+      order.communityEligibility?.hostProfile?.displayName?.trim() ||
+      null;
 
     return {
       bookingId: order.bookingId,
       eventTitle: order.event.title,
       eventDate,
       startTime: order.event.startTime ?? '',
+      endTime: order.event.endTime ?? '',
       venue: [order.event.venueName, order.event.city].filter(Boolean).join(', '),
       categoryTag: order.event.category?.name?.toUpperCase() ?? '',
+      communityName,
       coverBase64,
+      dateStamp,
       bookerEmail: order.user.email ?? null,
       attendees,
     };
@@ -325,6 +370,7 @@ export class TicketPdfService {
         bookingId: true,
         subtotal: true,
         discountAmount: true,
+        platformFee: true,
         taxAmount: true,
         totalAmount: true,
         razorpayPaymentId: true,
@@ -414,6 +460,7 @@ export class TicketPdfService {
       subtotal: Number(order.subtotal ?? order.totalAmount),
       discountAmount: Number(order.discountAmount ?? 0),
       couponCode: order.coupon?.code ?? null,
+      platformFee: Number(order.platformFee ?? 0),
       taxAmount: Number(order.taxAmount ?? 0),
       totalAmount: Number(order.totalAmount),
       razorpayPaymentId: order.razorpayPaymentId ?? null,
@@ -567,47 +614,140 @@ function buildTicketHtml(opts: {
   eventTitle: string;
   eventDate: string;
   startTime: string;
+  endTime: string;
   venue: string;
   categoryTag: string;
+  communityName: string | null;
   coverBase64: string;
+  dateStamp: TicketDateStamp;
   attendees: Array<{ fullName: string; ticketName: string; ticketCode: string; qrDataUrl: string }>;
 }): string {
-  const { bookingId, eventTitle, eventDate, startTime, venue, categoryTag, coverBase64, attendees } = opts;
+  const {
+    bookingId,
+    eventTitle,
+    eventDate,
+    startTime,
+    endTime,
+    venue,
+    categoryTag,
+    communityName,
+    coverBase64,
+    dateStamp,
+    attendees,
+  } = opts;
 
-  const scallopCount = 10;
-  const scallopsTop = Array.from({ length: scallopCount }).map(() => '<div class="sc-top"></div>').join('');
-  const scallopsBot = Array.from({ length: scallopCount }).map(() => '<div class="sc-bot"></div>').join('');
+  const timeRange = [startTime, endTime].filter(Boolean).join(' – ');
+  const dateAndTime = [eventDate, timeRange].filter(Boolean).join('  •  ');
+  const badgeText = communityName
+    ? `COMMUNITY · ${communityName}`
+    : categoryTag || 'OFFICIAL ENTRY PASS';
+
+  const calendarSvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`;
+  const pinSvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13S3 17 3 10a9 9 0 1 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>`;
 
   const pages = attendees
     .map(
-      (a) => `
-    <div class="ticket">
-      <div class="left" style="${coverBase64 ? `background-image:url('${coverBase64}');` : ''}">
-        <div class="overlay">
-          ${categoryTag ? `<div class="tag">${escapeHtml(categoryTag)}</div>` : ''}
-          <h1 class="title">${escapeHtml(eventTitle)}</h1>
-          <div class="details">
-            ${eventDate ? `<div class="row"><span class="ico">&#128197;</span><span>${escapeHtml(eventDate)}${startTime ? ` &bull; ${escapeHtml(startTime)}` : ''}</span></div>` : ''}
-            ${venue ? `<div class="row"><span class="ico">&#128205;</span><span>${escapeHtml(venue)}</span></div>` : ''}
+      (a, idx) => `
+    <div class="page">
+      <article class="pass-card">
+        <!-- Top Meetday Wordmark & Status -->
+        <header class="pass-header">
+          <img class="brand-logo" src="${MEETDAY_FULL_LOGO_DATA_URI}" alt="Meetday" />
+          <span class="status-pill">&#10003;&nbsp;CONFIRMED</span>
+        </header>
+
+        <!-- Event Poster Artwork or Graphic Date Banner -->
+        ${
+          coverBase64
+            ? `<div class="poster-wrap">
+                <img class="poster-img" src="${coverBase64}" alt="${escapeHtml(eventTitle)}" />
+                <div class="poster-scrim"></div>
+                <span class="poster-badge">${escapeHtml(badgeText)}</span>
+                ${
+                  attendees.length > 1
+                    ? `<span class="poster-count">PASS ${idx + 1} OF ${attendees.length}</span>`
+                    : ''
+                }
+              </div>`
+            : `<div class="poster-fallback">
+                <div class="poster-fallback-date">
+                  ${dateStamp.weekdayLabel ? `<span class="pf-week">${escapeHtml(dateStamp.weekdayLabel)}</span>` : ''}
+                  <div class="pf-main">
+                    <span class="pf-month">${escapeHtml(dateStamp.monthLabel)}</span>
+                    <span class="pf-day">${escapeHtml(dateStamp.dayLabel)}</span>
+                  </div>
+                  ${dateStamp.yearLabel ? `<span class="pf-year">${escapeHtml(dateStamp.yearLabel)}</span>` : ''}
+                </div>
+                <div class="poster-fallback-right">
+                  ${
+                    attendees.length > 1
+                      ? `<span class="poster-count-dark">PASS ${idx + 1} OF ${attendees.length}</span>`
+                      : ''
+                  }
+                  <span class="poster-badge">${escapeHtml(badgeText)}</span>
+                </div>
+              </div>`
+        }
+
+        <!-- Event Title & Venue/Time Metadata -->
+        <section class="event-section">
+          <h1 class="event-title">${escapeHtml(eventTitle)}</h1>
+          <div class="meta-card">
+            ${
+              dateAndTime
+                ? `<div class="meta-row">
+                    <span class="meta-ico yellow">${calendarSvg}</span>
+                    <span class="meta-txt">${escapeHtml(dateAndTime)}</span>
+                  </div>`
+                : ''
+            }
+            ${
+              venue
+                ? `<div class="meta-row">
+                    <span class="meta-ico purple">${pinSvg}</span>
+                    <span class="meta-txt">${escapeHtml(venue)}</span>
+                  </div>`
+                : ''
+            }
           </div>
-          <div class="att-name">${escapeHtml(a.fullName)}</div>
-          <div class="att-type">${escapeHtml(a.ticketName)}</div>
+        </section>
+
+        <!-- Signature Perforated Tear Seam -->
+        <div class="seam">
+          <span class="notch left"></span>
+          <div class="seam-line"></div>
+          <span class="notch right"></span>
         </div>
-      </div>
-      <div class="divider">
-        <div class="sc-group top">${scallopsTop}</div>
-        <div class="dash"></div>
-        <div class="sc-group bot">${scallopsBot}</div>
-      </div>
-      <div class="right">
-        <div class="brand-logo"></div>
-        <div class="bk-label">Booking ID</div>
-        <div class="bk-id">${escapeHtml(bookingId)}</div>
-        <div class="qr-box">
-          <img src="${a.qrDataUrl}" alt="QR" />
-        </div>
-        <div class="confirmed">&#10003;&nbsp;Ticket Confirmed</div>
-      </div>
+
+        <!-- Holder + Ticket Type + High-Contrast Scannable QR -->
+        <section class="qr-section">
+          <div class="holder-strip">
+            <div class="holder-col">
+              <span class="field-lbl">PASS HOLDER</span>
+              <span class="holder-name">${escapeHtml(a.fullName)}</span>
+            </div>
+            <div class="tier-col">
+              <span class="field-lbl">TICKET TYPE</span>
+              <span class="tier-pill">${escapeHtml(a.ticketName)}</span>
+            </div>
+          </div>
+
+          <div class="qr-card">
+            <img src="${a.qrDataUrl}" alt="Ticket QR Code" />
+          </div>
+
+          <p class="scan-hint">Turn screen brightness to maximum at entry &middot; Admits 1 once</p>
+        </section>
+
+        <!-- Booking ID Footer -->
+        <footer class="pass-footer">
+          <div class="bk-block">
+            <span class="bk-lbl">BOOKING REFERENCE</span>
+            <span class="bk-id">${escapeHtml(bookingId)}</span>
+          </div>
+          <span class="admit-chip">ADMIT 1 &bull; ${idx + 1}/${attendees.length}</span>
+        </footer>
+      </article>
     </div>`,
     )
     .join('');
@@ -617,62 +757,390 @@ function buildTicketHtml(opts: {
 <head>
 <meta charset="utf-8">
 <style>
-  *{margin:0;padding:0;box-sizing:border-box}
-  body{font-family:'Helvetica Neue',Arial,sans-serif;background:#ebebeb}
-  .ticket{
-    display:flex;width:800px;height:360px;
-    background:#fff;border-radius:16px;overflow:hidden;
-    page-break-after:always;
+  @page { size: 430px 800px; margin: 0; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 430px;
+    background: #EE2C2C;
+    font-family: 'Helvetica Neue', 'Segoe UI', Arial, sans-serif;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
-  /* Left panel */
-  .left{
-    flex:0 0 62%;
-    background:#1a1a2e no-repeat center/cover;
+  .page {
+    width: 430px;
+    height: 800px;
+    padding: 14px;
+    background: #EE2C2C;
+    page-break-after: always;
+    break-after: page;
+    overflow: hidden;
   }
-  .overlay{
-    width:100%;height:100%;
-    background:linear-gradient(to bottom,rgba(0,0,0,.1) 0%,rgba(0,0,0,.65) 55%,rgba(0,0,0,.88) 100%);
-    display:flex;flex-direction:column;justify-content:flex-end;
-    padding:24px 28px;
+  .page:last-child {
+    page-break-after: auto;
+    break-after: auto;
   }
-  .tag{
-    font-size:10px;font-weight:700;letter-spacing:1.5px;color:#ff6b6b;
-    background:rgba(255,255,255,.1);border:1px solid rgba(255,107,107,.55);
-    border-radius:4px;padding:3px 10px;align-self:flex-start;margin-bottom:10px;
+  .pass-card {
+    width: 100%;
+    height: 100%;
+    background: #FFFFFF;
+    border: 3px solid #111111;
+    border-radius: 26px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    position: relative;
   }
-  .title{
-    font-size:23px;font-weight:800;color:#fff;line-height:1.2;
-    margin-bottom:12px;text-shadow:0 2px 8px rgba(0,0,0,.5);
+  .pass-header {
+    height: 52px;
+    padding: 0 18px;
+    background: #FFFFFF;
+    border-bottom: 2.5px solid #111111;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
   }
-  .details{margin-bottom:14px}
-  .row{display:flex;align-items:center;gap:7px;color:rgba(255,255,255,.88);font-size:12px;margin-bottom:5px}
-  .ico{font-size:13px}
-  .att-name{font-size:15px;font-weight:700;color:#fff;margin-bottom:2px}
-  .att-type{font-size:11px;color:rgba(255,255,255,.6);letter-spacing:.4px}
-  /* Divider */
-  .divider{
-    flex:0 0 20px;display:flex;flex-direction:column;align-items:center;
-    background:#ebebeb;overflow:visible;position:relative;z-index:1;
+  .brand-logo {
+    height: 24px;
+    width: auto;
+    display: block;
+    object-fit: contain;
   }
-  .sc-group{display:flex;flex-direction:column;align-items:center}
-  .sc-top,.sc-bot{width:20px;height:10px;background:#ebebeb}
-  .sc-top{border-radius:0 0 10px 10px}
-  .sc-bot{border-radius:10px 10px 0 0}
-  .dash{flex:1;border-left:2px dashed #ccc;width:0}
-  /* Right panel */
-  .right{
-    flex:1;display:flex;flex-direction:column;align-items:center;
-    justify-content:center;padding:20px 22px;gap:5px;background:#fff;
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    background: #16A34A;
+    color: #FFFFFF;
+    border: 1.5px solid #111111;
+    border-radius: 999px;
+    font-size: 9px;
+    font-weight: 900;
+    letter-spacing: 0.08em;
+    padding: 4px 10px;
+    box-shadow: 1.5px 1.5px 0 #111111;
   }
-  .brand-logo{width:40px;height:40px;margin-bottom:4px;background:center/contain no-repeat url('${MEETDAY_LOGO_DATA_URI}')}
-  .bk-label{font-size:10px;color:#999;letter-spacing:1px;text-transform:uppercase}
-  .bk-id{font-family:'Courier New',monospace;font-size:18px;font-weight:800;color:#c0392b;letter-spacing:1px;margin-bottom:6px}
-  .qr-box{border:2px solid #c0392b;border-radius:8px;padding:8px;background:#fff}
-  .qr-box img{width:120px;height:120px;display:block}
-  .confirmed{
-    margin-top:8px;background:#eafaf1;color:#27ae60;
-    font-size:11px;font-weight:700;padding:4px 14px;
-    border-radius:20px;border:1px solid #a9dfbf;
+  .poster-wrap {
+    height: 164px;
+    position: relative;
+    overflow: hidden;
+    background: #1E1B4B;
+    border-bottom: 2.5px solid #111111;
+    flex-shrink: 0;
+  }
+  .poster-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .poster-scrim {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(to bottom, rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.12) 50%, rgba(0,0,0,0.68) 100%);
+  }
+  .poster-badge {
+    position: absolute;
+    left: 14px;
+    bottom: 12px;
+    max-width: 260px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    background: #6C32D1;
+    color: #FFFFFF;
+    border: 1.5px solid #111111;
+    border-radius: 999px;
+    padding: 4px 11px;
+    font-size: 9.5px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    box-shadow: 2px 2px 0 #111111;
+  }
+  .poster-count {
+    position: absolute;
+    right: 14px;
+    top: 12px;
+    background: #FFC940;
+    color: #111111;
+    border: 1.5px solid #111111;
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-size: 9px;
+    font-weight: 900;
+    letter-spacing: 0.08em;
+    box-shadow: 2px 2px 0 #111111;
+  }
+  .poster-fallback {
+    height: 148px;
+    background: #FFC940;
+    border-bottom: 2.5px solid #111111;
+    padding: 16px 18px;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    position: relative;
+    flex-shrink: 0;
+  }
+  .poster-fallback-date {
+    display: flex;
+    flex-direction: column;
+    line-height: 1;
+  }
+  .pf-week {
+    font-size: 9px;
+    font-weight: 900;
+    letter-spacing: 0.16em;
+    color: rgba(17,17,17,0.65);
+    margin-bottom: 4px;
+  }
+  .pf-main {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .pf-month {
+    font-size: 15px;
+    font-weight: 900;
+    letter-spacing: 0.14em;
+    color: #EE2C2C;
+  }
+  .pf-day {
+    font-size: 46px;
+    font-weight: 900;
+    color: #111111;
+    letter-spacing: -0.02em;
+  }
+  .pf-year {
+    font-size: 10px;
+    font-weight: 900;
+    letter-spacing: 0.14em;
+    color: rgba(17,17,17,0.58);
+    margin-top: 3px;
+  }
+  .poster-fallback-right {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: flex-start;
+    gap: 8px;
+  }
+  .poster-fallback .poster-badge {
+    position: absolute;
+    left: 18px;
+    bottom: 12px;
+    max-width: 356px;
+  }
+  .poster-count-dark {
+    background: #1E1B4B;
+    color: #FFFFFF;
+    border: 1.5px solid #111111;
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-size: 9px;
+    font-weight: 900;
+    letter-spacing: 0.08em;
+  }
+  .event-section {
+    padding: 14px 18px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .event-title {
+    font-size: 19px;
+    font-weight: 900;
+    line-height: 1.18;
+    color: #111111;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .meta-card {
+    background: #F8FAFC;
+    border: 1.5px solid rgba(17,17,17,0.18);
+    border-radius: 14px;
+    padding: 9px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .meta-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .meta-ico {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    border: 1px solid #111111;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+  .meta-ico.yellow { background: #FFC940; }
+  .meta-ico.purple { background: #EDE9FE; }
+  .meta-txt {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #1F2937;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .seam {
+    height: 22px;
+    display: flex;
+    align-items: center;
+    position: relative;
+    flex-shrink: 0;
+  }
+  .seam-line {
+    width: 100%;
+    border-top: 2px dashed rgba(17,17,17,0.28);
+    margin: 0 12px;
+  }
+  .notch {
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    background: #EE2C2C;
+    border: 2.5px solid #111111;
+    position: absolute;
+    top: 0;
+  }
+  .notch.left { left: -13px; }
+  .notch.right { right: -13px; }
+  .qr-section {
+    flex: 1;
+    padding: 10px 18px 14px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 0;
+  }
+  .holder-strip {
+    width: 100%;
+    background: #FFFBEB;
+    border: 2px solid #111111;
+    border-radius: 14px;
+    padding: 9px 13px;
+    box-shadow: 3px 3px 0 #111111;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .holder-col {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+  }
+  .tier-col {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    flex-shrink: 0;
+    max-width: 48%;
+  }
+  .field-lbl {
+    font-size: 8.5px;
+    font-weight: 900;
+    letter-spacing: 0.1em;
+    color: rgba(17,17,17,0.52);
+    text-transform: uppercase;
+    margin-bottom: 2px;
+  }
+  .holder-name {
+    font-size: 13.5px;
+    font-weight: 900;
+    color: #111111;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tier-pill {
+    display: inline-block;
+    background: #EE2C2C;
+    color: #FFFFFF;
+    border: 1.5px solid #111111;
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 10.5px;
+    font-weight: 900;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+  .qr-card {
+    background: #FFFFFF;
+    border: 2.5px solid #111111;
+    border-radius: 18px;
+    padding: 10px;
+    box-shadow: 4px 4px 0 #111111;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .qr-card img {
+    width: 172px;
+    height: 172px;
+    display: block;
+  }
+  .scan-hint {
+    font-size: 9.5px;
+    font-weight: 700;
+    color: rgba(17,17,17,0.52);
+    text-align: center;
+  }
+  .pass-footer {
+    height: 48px;
+    background: #1E1B4B;
+    border-top: 2.5px solid #111111;
+    padding: 0 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+  .bk-block {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .bk-lbl {
+    font-size: 8px;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    color: rgba(255,255,255,0.65);
+  }
+  .bk-id {
+    font-family: 'Courier New', monospace;
+    font-size: 14px;
+    font-weight: 900;
+    color: #FFC940;
+    letter-spacing: 0.08em;
+  }
+  .admit-chip {
+    background: rgba(255,255,255,0.14);
+    border: 1px solid rgba(255,255,255,0.35);
+    border-radius: 999px;
+    color: #FFFFFF;
+    font-size: 9.5px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    padding: 4px 10px;
   }
 </style>
 </head>
