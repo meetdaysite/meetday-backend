@@ -49,7 +49,7 @@ export class RefundsProcessor {
     });
 
     if (!refund) throw new Error(`Refund ${refundId} not found`);
-    if (refund.status !== 'PENDING') {
+    if (refund.status === 'COMPLETED' || refund.status === 'FAILED') {
       this.logger.warn(`Refund ${refundId} already ${refund.status} — skipping`);
       return;
     }
@@ -63,7 +63,6 @@ export class RefundsProcessor {
       if (!isMockOrFree) {
         const rzpRefund = await this.razorpay.payments.refund(paymentId, {
           amount: refund.totalAmount,
-          speed: 'optimum',
           notes: { refundId, orderId: refund.orderId },
         });
 
@@ -131,15 +130,24 @@ export class RefundsProcessor {
       this.logger.log(`Refund ${refundId} completed (₹${amountRupees.toFixed(2)})`);
     } catch (err: any) {
       const isLastAttempt = job.attemptsMade >= (job.opts.attempts ?? 1) - 1;
-      this.logger.error(`Refund ${refundId} failed (attempt ${job.attemptsMade + 1})`, err);
+      const errDetail =
+        err?.error?.description ||
+        err?.error?.reason ||
+        err?.message ||
+        (typeof err === 'object' ? JSON.stringify(err) : String(err));
+      this.logger.error(`Refund ${refundId} failed (attempt ${job.attemptsMade + 1}): ${errDetail}`);
 
-      if (isLastAttempt) {
+      if (!isLastAttempt) {
+        await this.prisma.refund
+          .update({ where: { id: refundId }, data: { status: 'PENDING' } })
+          .catch(() => undefined);
+      } else {
         const amountRupees = refund.totalAmount / 100;
         const user = refund.order.user;
 
         await this.prisma.refund.update({
           where: { id: refundId },
-          data: { status: 'FAILED', failedAt: new Date(), failureReason: err?.message ?? 'Unknown error' },
+          data: { status: 'FAILED', failedAt: new Date(), failureReason: errDetail },
         });
 
         if (user.email) {

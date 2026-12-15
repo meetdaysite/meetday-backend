@@ -3108,6 +3108,10 @@ export class AdminService {
           `Your event "${eventTitle}" has been cancelled by the platform team.`,
         )
         .catch((err) => this.logger.error('Failed to create event_force_cancelled notification', err));
+    } else if (event.kind === EventKind.TICKETED_ONLY) {
+      void this.notifyTicketedCommunitiesOnCancel(eventId, eventTitle, dto.reason).catch((err) =>
+        this.logger.error('Failed to notify communities on ticketed event cancel', err),
+      );
     }
 
     // Fan out refunds for all paid confirmed orders
@@ -3158,6 +3162,44 @@ export class AdminService {
 
     if (confirmedOrders.length > 0)
       this.logger.log(`Initiated refunds for ${confirmedOrders.length} confirmed order(s) on event ${eventId}`);
+  }
+
+  private async notifyTicketedCommunitiesOnCancel(
+    eventId: string,
+    eventTitle: string,
+    reason: string,
+  ): Promise<void> {
+    const eligibilities = await this.prisma.communityEventEligibility.findMany({
+      where: { eventId },
+      select: {
+        hostProfile: {
+          select: {
+            communityName: true,
+            displayName: true,
+            user: { select: { email: true, firstName: true } },
+          },
+        },
+      },
+    });
+    const seen = new Set<string>();
+    for (const el of eligibilities) {
+      const email = el.hostProfile?.user?.email?.trim().toLowerCase();
+      if (!email || seen.has(email)) continue;
+      seen.add(email);
+      const name =
+        el.hostProfile.communityName?.trim() ||
+        el.hostProfile.displayName?.trim() ||
+        el.hostProfile.user?.firstName ||
+        'Community Partner';
+      await this.mailQueue
+        .add('event-force-cancelled', {
+          to: email,
+          hostName: name,
+          eventTitle,
+          reason,
+        })
+        .catch((err) => this.logger.error(`Failed to queue cancel mail to ${email}`, err));
+    }
   }
 
   // ─── Sponsorship proposal review ───────────────────────────────────────────────
