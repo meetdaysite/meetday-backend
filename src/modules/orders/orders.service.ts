@@ -46,14 +46,14 @@ const PENDING_EXPIRY_MINUTES = 15;
 const DEFAULT_TICKETED_HOLD_MINUTES = 10;
 const RESEND_EMAIL_COOLDOWN_SECONDS = 60;
 const ORDER_IDEM_TTL_SECONDS = 120;
-const TICKETED_PROCESSING_FEE_RATE = 0.05;
+const TICKETED_BASE_FEE_RATE = 0.05;
 const TICKETED_GST_RATE = 0.18;
 
 /**
  * Authoritative server-side breakdown for TICKETED_ONLY orders:
  * - Discount deducts from the ticket base price (subtotal).
- * - If paid base price becomes 0 (free tickets or 100% coupon), processing fee & GST waive to 0.
- * - Otherwise, 5% processing fee and 18% GST apply on the pre-discount paid ticket base price.
+ * - If paid base price becomes 0 (free tickets or 100% coupon), base fee & GST waive to 0.
+ * - Otherwise, Base Fee (5% of pre-discount paid base price) and GST on Base Fee (18% of Base Fee) apply.
  */
 function computeTicketedOrderPricing(
   subtotal: number,
@@ -71,8 +71,8 @@ function computeTicketedOrderPricing(
   if (paidSubtotal <= 0 || paidNetSubtotal <= 0) {
     return { netSubtotal: 0, paidNetSubtotal: 0, platformFee: 0, taxAmount: 0, totalAmount: 0 };
   }
-  const platformFee = Math.round(paidSubtotal * TICKETED_PROCESSING_FEE_RATE * 100) / 100;
-  const taxAmount = Math.round(paidSubtotal * TICKETED_GST_RATE * 100) / 100;
+  const platformFee = Math.round(paidSubtotal * TICKETED_BASE_FEE_RATE * 100) / 100;
+  const taxAmount = Math.round(platformFee * TICKETED_GST_RATE * 100) / 100;
   const totalAmount = Math.round((netSubtotal + platformFee + taxAmount) * 100) / 100;
   return { netSubtotal, paidNetSubtotal, platformFee, taxAmount, totalAmount };
 }

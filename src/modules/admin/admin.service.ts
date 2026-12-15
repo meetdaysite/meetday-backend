@@ -1304,6 +1304,9 @@ export class AdminService {
     }
 
     const posterKey = dto.posterKey?.trim() ? this.normalizeTicketedPosterKey(dto.posterKey) : null;
+    const pdfBannerKey = dto.pdfBannerKey?.trim()
+      ? this.normalizeTicketedPosterKey(dto.pdfBannerKey)
+      : null;
 
     const existingSlug = await this.prisma.event.findUnique({
       where: { slug },
@@ -1347,10 +1350,13 @@ export class AdminService {
               description: t.description?.trim() || null,
             })),
           },
-          ...(posterKey
+          ...(posterKey || pdfBannerKey
             ? {
                 media: {
-                  create: [{ url: posterKey, type: MediaType.COVER, order: 0 }],
+                  create: [
+                    ...(posterKey ? [{ url: posterKey, type: MediaType.COVER, order: 0 }] : []),
+                    ...(pdfBannerKey ? [{ url: pdfBannerKey, type: MediaType.GALLERY, order: 0 }] : []),
+                  ],
                 },
               }
             : {}),
@@ -1445,6 +1451,13 @@ export class AdminService {
         : dto.posterKey === null || dto.posterKey.trim() === ''
           ? null
           : this.normalizeTicketedPosterKey(dto.posterKey);
+
+    const nextPdfBannerKey =
+      dto.pdfBannerKey === undefined
+        ? undefined
+        : dto.pdfBannerKey === null || dto.pdfBannerKey.trim() === ''
+          ? null
+          : this.normalizeTicketedPosterKey(dto.pdfBannerKey);
 
     const existingById = new Map(existing.tickets.map((t) => [t.id, t]));
     if (dto.tickets) {
@@ -1541,6 +1554,15 @@ export class AdminService {
         if (nextPosterKey !== null) {
           await tx.eventMedia.create({
             data: { eventId, url: nextPosterKey, type: MediaType.COVER, order: 0 },
+          });
+        }
+      }
+
+      if (nextPdfBannerKey !== undefined) {
+        await tx.eventMedia.deleteMany({ where: { eventId, type: MediaType.GALLERY } });
+        if (nextPdfBannerKey !== null) {
+          await tx.eventMedia.create({
+            data: { eventId, url: nextPdfBannerKey, type: MediaType.GALLERY, order: 0 },
           });
         }
       }
@@ -2992,6 +3014,7 @@ export class AdminService {
       select: {
         id: true,
         couponId: true,
+        communityEligibilityId: true,
         items: { select: { ticketId: true, quantity: true } },
       },
     });
@@ -3007,17 +3030,38 @@ export class AdminService {
       });
 
       for (const order of pendingOrders) {
-        for (const item of order.items) {
+        const sortedItems = [...order.items].sort((a, b) => a.ticketId.localeCompare(b.ticketId));
+        for (const item of sortedItems) {
           await tx.$executeRaw`
             UPDATE event_tickets
-            SET sold_count = GREATEST(sold_count - ${item.quantity}, 0)
+            SET "soldCount" = GREATEST("soldCount" - ${item.quantity}, 0)
             WHERE id = ${item.ticketId}
           `;
+        }
+        if (order.communityEligibilityId) {
+          const totalQty = sortedItems.reduce((sum, item) => sum + item.quantity, 0);
+          if (totalQty > 0) {
+            await tx.$executeRaw`
+              UPDATE community_event_eligibilities
+              SET "soldCount" = GREATEST("soldCount" - ${totalQty}, 0),
+                  "updatedAt" = NOW()
+              WHERE id = ${order.communityEligibilityId}
+            `;
+          }
+          for (const item of sortedItems) {
+            await tx.$executeRaw`
+              UPDATE community_event_ticket_caps
+              SET "soldCount" = GREATEST("soldCount" - ${item.quantity}, 0),
+                  "updatedAt" = NOW()
+              WHERE "eligibilityId" = ${order.communityEligibilityId}
+                AND "ticketId" = ${item.ticketId}
+            `;
+          }
         }
         if (order.couponId) {
           await tx.$executeRaw`
             UPDATE coupons
-            SET usage_count = GREATEST(usage_count - 1, 0)
+            SET "usageCount" = GREATEST("usageCount" - 1, 0)
             WHERE id = ${order.couponId}
           `;
         }
@@ -3101,7 +3145,7 @@ export class AdminService {
         .map((item) => ({
           orderItemId: item.id,
           quantity: item.quantity - item.cancelledCount,
-          attendeeIds: item.attendees.map((a) => a.id),
+          attendeeIds: (item.attendees ?? []).map((a) => a.id),
         }))
         .filter((i) => i.quantity > 0 && i.attendeeIds.length > 0);
 

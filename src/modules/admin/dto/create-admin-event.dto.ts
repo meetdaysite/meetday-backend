@@ -128,6 +128,15 @@ export class CreateAdminEventDto {
   @IsString()
   @MaxLength(500)
   posterKey?: string;
+
+  @ApiPropertyOptional({
+    example: 'events/ticketed-pre/gallery/uuid.jpg',
+    description: 'Optional cropped ticket PDF banner GCS key (EVENT_MEDIA GALLERY)',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  pdfBannerKey?: string;
 }
 
 export class UpdateAdminEventTicketDto extends CreateAdminEventTicketDto {
@@ -235,4 +244,15 @@ export class UpdateAdminEventDto {
   @IsString()
   @MaxLength(500)
   posterKey?: string | null;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    example: 'events/event-uuid/gallery/uuid.jpg',
+    description: 'GCS object key for cropped ticket PDF banner; pass null to remove or omit to keep',
+  })
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsString()
+  @MaxLength(500)
+  pdfBannerKey?: string | null;
 }

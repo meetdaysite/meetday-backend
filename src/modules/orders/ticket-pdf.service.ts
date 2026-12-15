@@ -271,10 +271,9 @@ export class TicketPdfService {
             city: true,
             category: { select: { name: true } },
             media: {
-              where: { type: 'COVER' },
+              where: { type: { in: ['COVER', 'GALLERY'] } },
               orderBy: { order: 'asc' },
-              select: { url: true },
-              take: 1,
+              select: { url: true, type: true },
             },
           },
         },
@@ -293,7 +292,9 @@ export class TicketPdfService {
     if (!order) throw new Error(`Order ${orderId} not found`);
 
     let coverBase64 = '';
-    const coverKey = order.event.media[0]?.url;
+    const pdfBannerMedia = order.event.media.find((m) => m.type === 'GALLERY');
+    const posterMedia = order.event.media.find((m) => m.type === 'COVER');
+    const coverKey = pdfBannerMedia?.url ?? posterMedia?.url ?? order.event.media[0]?.url;
     if (coverKey) {
       try {
         const signedUrl = await this.storageService.getPresignedDownloadUrl(coverKey);

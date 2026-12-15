@@ -623,7 +623,7 @@ describe('OrdersService', () => {
       ).rejects.toThrow(ForbiddenException);
     });
 
-    it('creates N OrderAttendee rows without groupAttendees, computes 5% fee + 18% GST on base price, and ignores price tampering', async () => {
+    it('creates N OrderAttendee rows without groupAttendees, computes 5% base fee + 18% GST on base fee, and ignores price tampering', async () => {
       const created = await ticketedService.createOrder(
         userId,
         {
@@ -641,8 +641,8 @@ describe('OrdersService', () => {
 
       expect(created.subtotal).toBe(1200);
       expect(created.platformFee).toBe(60);
-      expect(created.taxAmount).toBe(216);
-      expect(created.totalAmount).toBe(1476);
+      expect(created.taxAmount).toBe(10.8);
+      expect(created.totalAmount).toBe(1270.8);
       expect(created.communityEligibilityId).toBe('elig-uuid');
       expect(created.buyerPhone).toBe('+91 9876543210');
 
@@ -657,7 +657,7 @@ describe('OrdersService', () => {
       expect(itemData.attendees.create[2].isLead).toBe(false);
     });
 
-    it('waives processing fee and GST to 0 when 100% coupon makes base price free, and applies 5% + 18% on pre-discount base price otherwise', async () => {
+    it('waives base fee and GST to 0 when 100% coupon makes base price free, and applies 5% base fee + 18% GST on base fee otherwise', async () => {
       prisma.coupon.findUnique.mockResolvedValue({
         id: 'coup-free',
         target: 'ATTENDEE',
@@ -727,10 +727,10 @@ describe('OrdersService', () => {
       expect(partialDiscountOrder.subtotal).toBe(800);
       expect(partialDiscountOrder.discountAmount).toBe(80);
       expect(partialDiscountOrder.netSubtotal).toBe(720);
-      // 5% and 18% computed on pre-discount base price (800): 40 and 144 -> total 904
+      // 5% base fee on 800 = 40; 18% GST on base fee 40 = 7.2 -> total 767.2
       expect(partialDiscountOrder.platformFee).toBe(40);
-      expect(partialDiscountOrder.taxAmount).toBe(144);
-      expect(partialDiscountOrder.totalAmount).toBe(904);
+      expect(partialDiscountOrder.taxAmount).toBe(7.2);
+      expect(partialDiscountOrder.totalAmount).toBe(767.2);
     });
 
     it('rejects when community ticket cap is exhausted (pre-check or concurrent race)', async () => {
@@ -878,8 +878,8 @@ describe('OrdersService', () => {
         discountAmount: 80,
         netSubtotal: 720,
         platformFee: 40,
-        taxAmount: 144,
-        totalAmount: 904,
+        taxAmount: 7.2,
+        totalAmount: 767.2,
         gstMode: 'ADD',
       });
     });
@@ -1101,8 +1101,8 @@ describe('OrdersService', () => {
           [role],
         );
         expect(quote.platformFee).toBe(20);
-        expect(quote.taxAmount).toBe(72);
-        expect(quote.totalAmount).toBe(492);
+        expect(quote.taxAmount).toBe(3.6);
+        expect(quote.totalAmount).toBe(423.6);
       }
 
       // HOST_EVENT still blocks non-USER callers
@@ -1519,8 +1519,8 @@ describe('OrdersService', () => {
           discountAmount: 100,
           couponCode: 'ALPHA10',
           platformFee: 50,
-          taxAmount: 180,
-          totalAmount: 1130,
+          taxAmount: 9,
+          totalAmount: 959,
           razorpayPaymentId: 'pay_live_999',
           confirmedAt: '13 Dec 2026, 9:30 pm',
           tierSummary: [{ name: 'Gold', quantity: 2, unitPrice: 500 }],
@@ -1534,9 +1534,9 @@ describe('OrdersService', () => {
       expect(buyerBuilt.html).toContain('pay_live_999');
       expect(buyerBuilt.html).toContain('buyer@example.com');
       expect(buyerBuilt.html).toContain('ALPHA10');
-      expect(buyerBuilt.html).toContain('Processing Fee (5%)');
-      expect(buyerBuilt.html).toContain('GST (18%)');
-      expect(buyerBuilt.html).toContain('1,130');
+      expect(buyerBuilt.html).toContain('Base Fee (5%)');
+      expect(buyerBuilt.html).toContain('GST on Base Fee (18%)');
+      expect(buyerBuilt.html).toContain('959');
 
       const communityBuilt = mailSvc.buildCommunityTicketSaleEmailPayload({
         to: 'community@alpha.org',

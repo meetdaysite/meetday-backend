@@ -1224,6 +1224,7 @@ describe('AdminService', () => {
       prisma.order.findMany.mockResolvedValue([{
         id: 'order-uuid',
         couponId: null,
+        communityEligibilityId: null,
         items: [{ id: 'item-uuid', ticketId: 'ticket-uuid', quantity: 1, cancelledCount: 0, attendees: [] }],
       }]);
       prisma.order.updateMany.mockResolvedValue({});
@@ -1232,6 +1233,37 @@ describe('AdminService', () => {
 
       expect(prisma.$executeRaw).toHaveBeenCalled();
       expect(result.pendingOrdersCancelled).toBe(1);
+    });
+
+    it('force-cancels TICKETED_ONLY event, releases community holds, and skips host notifications', async () => {
+      prisma.event.findUnique.mockResolvedValue({
+        id: 'ticketed-event-uuid',
+        kind: 'TICKETED_ONLY',
+        title: 'Ticketed Show',
+        status: 'PUBLISHED',
+        hostProfileId: null,
+        hostProfile: null,
+      });
+      prisma.order.findMany
+        .mockResolvedValueOnce([
+          {
+            id: 'order-uuid',
+            couponId: 'coupon-uuid',
+            communityEligibilityId: 'elig-uuid',
+            items: [{ id: 'item-uuid', ticketId: 'ticket-uuid', quantity: 2, cancelledCount: 0, attendees: [] }],
+          },
+        ])
+        .mockResolvedValueOnce([]);
+      prisma.order.updateMany.mockResolvedValue({});
+
+      const result = await service.forceCancelEvent('ticketed-event-uuid', adminId, {
+        reason: 'Test event cleanup',
+      });
+
+      expect(result.pendingOrdersCancelled).toBe(1);
+      // 1 tier update + 1 community eligibility update + 1 community tier cap update + 1 coupon update
+      expect(prisma.$executeRaw).toHaveBeenCalledTimes(4);
+      expect(mockMailQueue.add).not.toHaveBeenCalledWith('event-force-cancelled', expect.any(Object));
     });
   });
 
@@ -1731,6 +1763,46 @@ describe('AdminService', () => {
           tickets: [{ name: 'GA', price: 500, totalCapacity: 50 }],
         }),
       ).rejects.toThrow(BadRequestException);
+    });
+
+    it('createTicketedEvent() persists optional GALLERY pdfBannerKey alongside COVER posterKey', async () => {
+      prisma.event.findUnique.mockResolvedValue(null);
+      prisma.event.create.mockResolvedValue({
+        id: 'ev-2',
+        slug: 'banner-event',
+        title: 'Banner Event',
+        tickets: [{ id: 't-1' }],
+        media: [
+          { url: 'events/ticketed-pre/cover/p.jpg', type: 'COVER', order: 0 },
+          { url: 'events/ticketed-pre/gallery/b.jpg', type: 'GALLERY', order: 0 },
+        ],
+      });
+
+      await service.createTicketedEvent(adminId, {
+        title: 'Banner Event',
+        slug: 'banner-event',
+        eventDate: new Date(Date.now() + 86400_000).toISOString(),
+        startTime: '6:00 PM',
+        endTime: '10:00 PM',
+        venueName: 'Club',
+        city: 'Bengaluru',
+        posterKey: 'events/ticketed-pre/cover/p.jpg',
+        pdfBannerKey: 'events/ticketed-pre/gallery/b.jpg',
+        tickets: [{ name: 'GA', price: 500, totalCapacity: 50 }],
+      });
+
+      expect(prisma.event.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            media: {
+              create: [
+                { url: 'events/ticketed-pre/cover/p.jpg', type: 'COVER', order: 0 },
+                { url: 'events/ticketed-pre/gallery/b.jpg', type: 'GALLERY', order: 0 },
+              ],
+            },
+          }),
+        }),
+      );
     });
 
     it('updateTicketedEvent() rejects shrinking tier capacity below allocated community caps', async () => {

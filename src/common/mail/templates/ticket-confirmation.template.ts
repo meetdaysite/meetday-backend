@@ -97,7 +97,7 @@ export function ticketedOrderConfirmationTemplate(data: TicketedConfirmationEmai
       ${
         hasPlatformFee
           ? `<tr>
-              <td style="padding:4px 0;color:#4b5563;font-size:12px;">Processing Fee (5%)</td>
+              <td style="padding:4px 0;color:#4b5563;font-size:12px;">Base Fee (5%)</td>
               <td style="padding:4px 0;color:#4b5563;font-size:12px;text-align:right;">${formatInr(data.platformFee!)}</td>
             </tr>`
           : ''
@@ -105,7 +105,7 @@ export function ticketedOrderConfirmationTemplate(data: TicketedConfirmationEmai
       ${
         hasTax
           ? `<tr>
-              <td style="padding:4px 0;color:#4b5563;font-size:12px;">GST (18%)</td>
+              <td style="padding:4px 0;color:#4b5563;font-size:12px;">GST on Base Fee (18%)</td>
               <td style="padding:4px 0;color:#4b5563;font-size:12px;text-align:right;">${formatInr(data.taxAmount!)}</td>
             </tr>`
           : ''
