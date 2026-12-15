@@ -1279,6 +1279,28 @@ export class AdminController {
     return this.adminService.deleteTicketedEvent(id, adminId);
   }
 
+  @Post('events/:id/archive')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Archive a CANCELLED or COMPLETED event' })
+  archiveEvent(
+    @Param('id', ParseUUIDPipe) id: string,
+    @GetUser('id') adminId: string,
+  ) {
+    return this.adminService.archiveEvent(id, adminId);
+  }
+
+  @Post('events/:id/unarchive')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Restore an archived event' })
+  unarchiveEvent(
+    @Param('id', ParseUUIDPipe) id: string,
+    @GetUser('id') adminId: string,
+  ) {
+    return this.adminService.unarchiveEvent(id, adminId);
+  }
+
   @Get('events/:id/eligibility')
   @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR')
   @ApiOperation({

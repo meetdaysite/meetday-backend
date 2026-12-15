@@ -31,6 +31,7 @@ function makePrisma() {
       delete: jest.fn(),
     },
     communityEventEligibility: { findUnique: jest.fn() },
+    coupon: { findMany: jest.fn().mockResolvedValue([]) },
     eventTicket: { deleteMany: jest.fn(), createMany: jest.fn() },
     eventRefundPolicy: { upsert: jest.fn() },
     eventMedia: { deleteMany: jest.fn(), createMany: jest.fn() },
@@ -765,6 +766,7 @@ describe('EventsService', () => {
       prisma.communityEventEligibility.findUnique.mockResolvedValue({
         id: eligId,
         eventId,
+        hostProfileId: 'hp-comm-uuid',
         isActive: true,
         maxTickets: 25,
         soldCount: 5,
@@ -965,6 +967,54 @@ describe('EventsService', () => {
           communityCap: 0,
           communityRemainingCap: 0,
         }),
+      ]);
+    });
+
+    it('returns active eligible coupons not yet exhausted for the unlocked community', async () => {
+      const { accessToken } = await service.verifyCommunityCode(slug, 'K7P9M2XQ', '1.2.3.4');
+      prisma.coupon.findMany.mockResolvedValueOnce([
+        {
+          code: 'SAVE100',
+          description: 'Flat ₹100 off',
+          discountType: 'FIXED_AMOUNT',
+          discountValue: 100,
+          minOrderValue: 500,
+          maxDiscountAmount: null,
+          maxUsages: 50,
+          usageCount: 10,
+        },
+        {
+          code: 'EXHAUSTED',
+          description: null,
+          discountType: 'PERCENTAGE',
+          discountValue: 20,
+          minOrderValue: null,
+          maxDiscountAmount: 200,
+          maxUsages: 5,
+          usageCount: 5,
+        },
+      ]);
+
+      const res = await service.getTicketedEventTickets(slug, accessToken);
+      expect(prisma.coupon.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            eventId,
+            target: 'ATTENDEE',
+            isActive: true,
+            communityEligibilities: { some: { hostProfileId: 'hp-comm-uuid' } },
+          }),
+        }),
+      );
+      expect(res.availableCoupons).toEqual([
+        {
+          code: 'SAVE100',
+          description: 'Flat ₹100 off',
+          discountType: 'FIXED_AMOUNT',
+          discountValue: 100,
+          minOrderValue: 500,
+          maxDiscountAmount: null,
+        },
       ]);
     });
   });

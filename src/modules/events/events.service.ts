@@ -1600,6 +1600,7 @@ export class EventsService {
       select: {
         id: true,
         eventId: true,
+        hostProfileId: true,
         isActive: true,
         maxTickets: true,
         soldCount: true,
@@ -1631,6 +1632,46 @@ export class EventsService {
       (eligibility.ticketCaps ?? []).map((cap) => [cap.ticketId, cap]),
     );
 
+    const now = new Date();
+    const rawCoupons = this.prisma.coupon?.findMany
+      ? await this.prisma.coupon.findMany({
+          where: {
+            eventId: event.id,
+            target: 'ATTENDEE',
+            isActive: true,
+            communityEligibilities: {
+              some: { hostProfileId: eligibility.hostProfileId },
+            },
+            AND: [
+              { OR: [{ validFrom: null }, { validFrom: { lte: now } }] },
+              { OR: [{ validUntil: null }, { validUntil: { gte: now } }] },
+            ],
+          },
+          orderBy: [{ minOrderValue: 'asc' }, { discountValue: 'desc' }],
+          select: {
+            code: true,
+            description: true,
+            discountType: true,
+            discountValue: true,
+            minOrderValue: true,
+            maxDiscountAmount: true,
+            maxUsages: true,
+            usageCount: true,
+          },
+        })
+      : [];
+
+    const availableCoupons = rawCoupons
+      .filter((c) => c.maxUsages === null || c.usageCount < c.maxUsages)
+      .map((c) => ({
+        code: c.code,
+        description: c.description ?? null,
+        discountType: c.discountType,
+        discountValue: Number(c.discountValue),
+        minOrderValue: c.minOrderValue !== null ? Number(c.minOrderValue) : null,
+        maxDiscountAmount: c.maxDiscountAmount !== null ? Number(c.maxDiscountAmount) : null,
+      }));
+
     return {
       eventId: event.id,
       slug: event.slug,
@@ -1641,6 +1682,7 @@ export class EventsService {
       remainingCap,
       maxQuantityPerOrder: this.getMaxQuantityPerOrder(),
       expiresAt: new Date(payload.exp * 1000).toISOString(),
+      availableCoupons,
       tiers: event.tickets.map((t) => {
         const tierGlobalAvailable = Math.max(0, t.totalCapacity - t.soldCount);
         const tierCap = capByTicketId.get(t.id);

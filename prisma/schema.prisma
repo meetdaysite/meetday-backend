@@ -1305,6 +1305,7 @@ model Event {
   // Cancellation
   cancelledAt        DateTime?
   cancellationReason String?
+  archivedAt         DateTime?
 
   // Submission tracking
   submittedAt DateTime?

@@ -2602,6 +2602,7 @@ export class AdminService {
     if (query.city) where.city = { contains: query.city, mode: 'insensitive' };
     if (query.hostProfileId) where.hostProfileId = query.hostProfileId;
     if (query.categoryId) where.categoryId = query.categoryId;
+    if (!query.includeArchived) where.archivedAt = null;
 
     const [events, total] = await Promise.all([
       this.prisma.event.findMany({
@@ -2616,6 +2617,7 @@ export class AdminService {
           eventDate: true,
           city: true,
           isFree: true,
+          archivedAt: true,
           submittedAt: true,
           createdAt: true,
           category: { select: { id: true, name: true } },
@@ -3121,6 +3123,59 @@ export class AdminService {
       message: 'Event force-cancelled successfully',
       pendingOrdersCancelled: pendingOrders.length,
     };
+  }
+
+  async archiveEvent(eventId: string, adminId: string) {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: { id: true, title: true, status: true, archivedAt: true },
+    });
+    if (!event) throw new NotFoundException('Event not found');
+    if (event.status !== 'CANCELLED' && event.status !== 'COMPLETED') {
+      throw new BadRequestException('Only CANCELLED or COMPLETED events can be archived');
+    }
+    if (event.archivedAt) return { message: 'Event is already archived' };
+
+    await this.prisma.event.update({
+      where: { id: eventId },
+      data: { archivedAt: new Date() },
+    });
+
+    this.auditLogService.log({
+      actorId: adminId,
+      actorRole: 'ADMIN',
+      action: 'EVENT_CANCELLED',
+      entityType: 'EVENT',
+      entityId: eventId,
+      metadata: { subAction: 'EVENT_ARCHIVED', eventTitle: event.title },
+    });
+
+    return { message: 'Event archived' };
+  }
+
+  async unarchiveEvent(eventId: string, adminId: string) {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: { id: true, title: true, archivedAt: true },
+    });
+    if (!event) throw new NotFoundException('Event not found');
+    if (!event.archivedAt) return { message: 'Event is not archived' };
+
+    await this.prisma.event.update({
+      where: { id: eventId },
+      data: { archivedAt: null },
+    });
+
+    this.auditLogService.log({
+      actorId: adminId,
+      actorRole: 'ADMIN',
+      action: 'EVENT_CANCELLED',
+      entityType: 'EVENT',
+      entityId: eventId,
+      metadata: { subAction: 'EVENT_UNARCHIVED', eventTitle: event.title },
+    });
+
+    return { message: 'Event restored from archive' };
   }
 
   private async syncTotalEventsHosted(hostProfileId: string): Promise<void> {
