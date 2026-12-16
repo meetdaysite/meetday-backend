@@ -294,7 +294,7 @@ export class TicketPdfService {
     let coverBase64 = '';
     const pdfBannerMedia = order.event.media.find((m) => m.type === 'GALLERY');
     const posterMedia = order.event.media.find((m) => m.type === 'COVER');
-    const coverKey = pdfBannerMedia?.url ?? posterMedia?.url ?? order.event.media[0]?.url;
+    const coverKey = posterMedia?.url ?? pdfBannerMedia?.url ?? order.event.media[0]?.url;
     if (coverKey) {
       try {
         const signedUrl = await this.storageService.getPresignedDownloadUrl(coverKey);
@@ -821,7 +821,9 @@ function buildTicketHtml(opts: {
     box-shadow: 1.5px 1.5px 0 #111111;
   }
   .poster-wrap {
-    height: 164px;
+    width: 100%;
+    aspect-ratio: 2 / 1;
+    height: 198px;
     position: relative;
     overflow: hidden;
     background: #1E1B4B;
@@ -944,16 +946,16 @@ function buildTicketHtml(opts: {
     letter-spacing: 0.08em;
   }
   .event-section {
-    padding: 14px 18px 12px;
+    padding: 11px 18px 9px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     flex-shrink: 0;
   }
   .event-title {
-    font-size: 19px;
+    font-size: 18.5px;
     font-weight: 900;
-    line-height: 1.18;
+    line-height: 1.16;
     color: #111111;
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -1021,7 +1023,7 @@ function buildTicketHtml(opts: {
   .notch.right { right: -13px; }
   .qr-section {
     flex: 1;
-    padding: 10px 18px 14px;
+    padding: 8px 18px 10px;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1033,7 +1035,7 @@ function buildTicketHtml(opts: {
     background: #FFFBEB;
     border: 2px solid #111111;
     border-radius: 14px;
-    padding: 9px 13px;
+    padding: 8px 12px;
     box-shadow: 3px 3px 0 #111111;
     display: flex;
     align-items: center;
@@ -1088,15 +1090,15 @@ function buildTicketHtml(opts: {
     background: #FFFFFF;
     border: 2.5px solid #111111;
     border-radius: 18px;
-    padding: 10px;
+    padding: 8px;
     box-shadow: 4px 4px 0 #111111;
     display: inline-flex;
     align-items: center;
     justify-content: center;
   }
   .qr-card img {
-    width: 172px;
-    height: 172px;
+    width: 150px;
+    height: 150px;
     display: block;
   }
   .scan-hint {
