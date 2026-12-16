@@ -1460,6 +1460,7 @@ export class AdminService {
           : this.normalizeTicketedPosterKey(dto.pdfBannerKey);
 
     const existingById = new Map(existing.tickets.map((t) => [t.id, t]));
+    const eventHasSoldTickets = existing.tickets.some((ticket) => ticket.soldCount > 0);
     if (dto.tickets) {
       const keepIds = new Set(dto.tickets.map((t) => t.id).filter((id): id is string => Boolean(id)));
       for (const oldTicket of existing.tickets) {
@@ -1474,6 +1475,15 @@ export class AdminService {
           const prev = existingById.get(t.id);
           if (!prev) {
             throw new BadRequestException(`Ticket tier ${t.id} does not belong to this event`);
+          }
+          if (
+            eventHasSoldTickets &&
+            typeof prev.totalCapacity === 'number' &&
+            t.totalCapacity < prev.totalCapacity
+          ) {
+            throw new BadRequestException(
+              `Capacity for "${t.name}" (${t.totalCapacity}) can only be increased once tickets have been bought (current: ${prev.totalCapacity})`,
+            );
           }
           if (t.totalCapacity < prev.soldCount) {
             throw new BadRequestException(
@@ -1729,6 +1739,16 @@ export class AdminService {
     };
   }
 
+  private normalizeManualCommunityCode(rawCode: string): string {
+    const code = rawCode.trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{3,32}$/.test(code)) {
+      throw new BadRequestException(
+        'Community code must be 3-32 characters using only letters, numbers, hyphens, or underscores',
+      );
+    }
+    return code;
+  }
+
   private validateRequestedTierCaps(
     tierCapsInput: Array<{ ticketId: string; maxTickets: number | null }> | undefined,
     eventTiers: Array<{ id: string; name: string; totalCapacity: number }>,
@@ -1824,12 +1844,23 @@ export class AdminService {
 
       const createdRows = [];
       for (const hostProfileId of toCreate) {
-        let code = this.generateCommunityCode();
-        for (let attempt = 0; attempt < 25 && usedCodes.has(code); attempt++) {
+        const rawCustomCode = dto.customCodes?.[hostProfileId];
+        let code: string;
+        if (typeof rawCustomCode === 'string' && rawCustomCode.trim() !== '') {
+          code = this.normalizeManualCommunityCode(rawCustomCode);
+          if (usedCodes.has(code)) {
+            throw new ConflictException(
+              `Community code "${code}" is already in use for this event`,
+            );
+          }
+        } else {
           code = this.generateCommunityCode();
-        }
-        if (usedCodes.has(code)) {
-          throw new ConflictException('Failed to generate a unique community code; please try again');
+          for (let attempt = 0; attempt < 25 && usedCodes.has(code); attempt++) {
+            code = this.generateCommunityCode();
+          }
+          if (usedCodes.has(code)) {
+            throw new ConflictException('Failed to generate a unique community code; please try again');
+          }
         }
         usedCodes.add(code);
 
@@ -1955,6 +1986,43 @@ export class AdminService {
         );
       }
 
+      const eventHasSoldTickets =
+        eventTiers.some((t) => t.soldCount > 0) || existing.soldCount > 0;
+      if (eventHasSoldTickets && dto.maxTickets !== undefined) {
+        if (existing.maxTickets === null && dto.maxTickets !== null) {
+          throw new BadRequestException(
+            'Community cap cannot be reduced from Unlimited once tickets have been bought',
+          );
+        }
+        if (
+          existing.maxTickets !== null &&
+          dto.maxTickets !== null &&
+          dto.maxTickets < existing.maxTickets
+        ) {
+          throw new BadRequestException(
+            `Community cap (${dto.maxTickets}) can only be increased once tickets have been bought (current: ${existing.maxTickets})`,
+          );
+        }
+      }
+
+      let nextCommunityCode: string | undefined;
+      if (dto.communityCode !== undefined) {
+        nextCommunityCode = this.normalizeManualCommunityCode(dto.communityCode);
+        const duplicate = await tx.communityEventEligibility.findFirst({
+          where: {
+            eventId,
+            communityCode: nextCommunityCode,
+            NOT: { id: eligibilityId },
+          },
+          select: { id: true },
+        });
+        if (duplicate) {
+          throw new ConflictException(
+            `Community code "${nextCommunityCode}" is already in use for this event`,
+          );
+        }
+      }
+
       const otherAllocatedByTicketId = new Map<string, number>();
       const selfCapByTicketId = new Map<string, { maxTickets: number | null; soldCount: number }>();
       for (const c of allCaps) {
@@ -1976,6 +2044,23 @@ export class AdminService {
           const tier = tierById.get(ticketId)!;
           const existingCap = selfCapByTicketId.get(ticketId);
           const currentSold = existingCap?.soldCount ?? 0;
+
+          if (eventHasSoldTickets && existingCap) {
+            if (existingCap.maxTickets === null && nextCap !== null) {
+              throw new BadRequestException(
+                `Cap for "${tier.name}" cannot be reduced from Unlimited once tickets have been bought`,
+              );
+            }
+            if (
+              existingCap.maxTickets !== null &&
+              nextCap !== null &&
+              nextCap < existingCap.maxTickets
+            ) {
+              throw new BadRequestException(
+                `Cap for "${tier.name}" (${nextCap}) can only be increased once tickets have been bought (current: ${existingCap.maxTickets})`,
+              );
+            }
+          }
 
           if (nextCap !== null) {
             if (nextCap < currentSold) {
@@ -2008,26 +2093,37 @@ export class AdminService {
         }
       }
 
-      const updated = await tx.communityEventEligibility.update({
-        where: { id: eligibilityId },
-        data: {
-          ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
-          ...(dto.maxTickets !== undefined ? { maxTickets: dto.maxTickets } : {}),
-        },
-        include: {
-          hostProfile: {
-            select: {
-              id: true,
-              displayName: true,
-              communityName: true,
-              user: { select: { id: true, firstName: true, lastName: true, email: true } },
+      let updated;
+      try {
+        updated = await tx.communityEventEligibility.update({
+          where: { id: eligibilityId },
+          data: {
+            ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+            ...(dto.maxTickets !== undefined ? { maxTickets: dto.maxTickets } : {}),
+            ...(nextCommunityCode !== undefined ? { communityCode: nextCommunityCode } : {}),
+          },
+          include: {
+            hostProfile: {
+              select: {
+                id: true,
+                displayName: true,
+                communityName: true,
+                user: { select: { id: true, firstName: true, lastName: true, email: true } },
+              },
+            },
+            ticketCaps: {
+              select: { ticketId: true, maxTickets: true, soldCount: true },
             },
           },
-          ticketCaps: {
-            select: { ticketId: true, maxTickets: true, soldCount: true },
-          },
-        },
-      });
+        });
+      } catch (err) {
+        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+          throw new ConflictException(
+            `Community code "${nextCommunityCode}" is already in use for this event`,
+          );
+        }
+        throw err;
+      }
 
       const finalAllocatedByTicketId = new Map<string, number>();
       for (const tier of eventTiers) {

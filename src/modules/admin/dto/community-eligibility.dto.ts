@@ -4,9 +4,14 @@ import {
   IsArray,
   IsBoolean,
   IsInt,
+  IsObject,
   IsOptional,
+  IsString,
   IsUUID,
+  Matches,
+  MaxLength,
   Min,
+  MinLength,
   ValidateIf,
   ValidateNested,
 } from 'class-validator';
@@ -51,6 +56,14 @@ export class AddEventEligibilityDto {
   @ValidateNested({ each: true })
   @Type(() => CommunityTierCapInputDto)
   tierCaps?: CommunityTierCapInputDto[];
+
+  @ApiPropertyOptional({
+    example: { 'host-profile-uuid': 'CAMPUS26' },
+    description: 'Optional map of hostProfileId -> custom community code (3-32 chars, A-Z, 0-9, -, _). Auto-generated if omitted.',
+  })
+  @IsOptional()
+  @IsObject()
+  customCodes?: Record<string, string>;
 }
 
 export class UpdateEventEligibilityDto {
@@ -58,6 +71,16 @@ export class UpdateEventEligibilityDto {
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;
+
+  @ApiPropertyOptional({ example: 'CAMPUS26', description: 'Manual community access code (3-32 chars, A-Z, 0-9, -, _)' })
+  @IsOptional()
+  @IsString()
+  @MinLength(3)
+  @MaxLength(32)
+  @Matches(/^[A-Za-z0-9_-]+$/, {
+    message: 'Community code must contain only letters, numbers, hyphens, or underscores',
+  })
+  communityCode?: string;
 
   @ApiPropertyOptional({ example: 150, nullable: true, description: 'Legacy max tickets cap (null for unlimited); cannot be below soldCount' })
   @IsOptional()
