@@ -637,6 +637,9 @@ describe('OrdersService', () => {
         } as any,
         'valid-token',
         true,
+        undefined,
+        undefined,
+        '+919876543210',
       );
 
       expect(created.subtotal).toBe(1200);
@@ -644,7 +647,7 @@ describe('OrdersService', () => {
       expect(created.taxAmount).toBe(10.8);
       expect(created.totalAmount).toBe(1270.8);
       expect(created.communityEligibilityId).toBe('elig-uuid');
-      expect(created.buyerPhone).toBe('+91 9876543210');
+      expect(created.buyerPhone).toBe('+919876543210');
 
       const itemData = (created.items as any).create[0];
       expect(itemData.attendees.create).toHaveLength(3);
@@ -681,11 +684,14 @@ describe('OrdersService', () => {
           eventId,
           items: [{ ticketId, quantity: 2 }],
           buyerName: 'Riya Sen',
-          buyerPhone: '9876543210',
+          buyerPhone: '+919876543210',
           couponCode: 'FREE100',
         },
         'valid-token',
         true,
+        undefined,
+        undefined,
+        '+919876543210',
       );
 
       expect(freeOrder.subtotal).toBe(800);
@@ -717,11 +723,14 @@ describe('OrdersService', () => {
           eventId,
           items: [{ ticketId, quantity: 2 }],
           buyerName: 'Riya Sen',
-          buyerPhone: '9876543210',
+          buyerPhone: '+919876543210',
           couponCode: 'SAVE10',
         },
         'valid-token',
         true,
+        undefined,
+        undefined,
+        '+919876543210',
       );
 
       expect(partialDiscountOrder.subtotal).toBe(800);
@@ -747,10 +756,13 @@ describe('OrdersService', () => {
             eventId,
             items: [{ ticketId, quantity: 2 }],
             buyerName: 'Riya Sen',
-            buyerPhone: '9876543210',
+            buyerPhone: '+919876543210',
           },
           'valid-token',
           true,
+          undefined,
+          undefined,
+          '+919876543210',
         ),
       ).rejects.toThrow(ConflictException);
 
@@ -776,10 +788,13 @@ describe('OrdersService', () => {
             eventId,
             items: [{ ticketId, quantity: 2 }],
             buyerName: 'Riya Sen',
-            buyerPhone: '9876543210',
+            buyerPhone: '+919876543210',
           },
           'valid-token',
           true,
+          undefined,
+          undefined,
+          '+919876543210',
         ),
       ).rejects.toThrow(ConflictException);
     });
@@ -806,10 +821,13 @@ describe('OrdersService', () => {
             eventId,
             items: [{ ticketId, quantity: 2 }],
             buyerName: 'Riya Sen',
-            buyerPhone: '9876543210',
+            buyerPhone: '+919876543210',
           },
           'valid-token',
           true,
+          undefined,
+          undefined,
+          '+919876543210',
         ),
       ).rejects.toThrow(ConflictException);
     });
@@ -946,10 +964,49 @@ describe('OrdersService', () => {
             eventId,
             items: [{ ticketId, quantity: 1 }],
             buyerName: 'Unverified Buyer',
-            buyerPhone: '9876543210',
+            buyerPhone: '+919876543210',
           },
           'valid-token',
           false,
+          undefined,
+          undefined,
+          '+919876543210',
+        ),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('rejects missing or mismatched verified Firebase phone on TICKETED_ONLY createOrder()', async () => {
+      await expect(
+        ticketedService.createOrder(
+          userId,
+          {
+            eventId,
+            items: [{ ticketId, quantity: 1 }],
+            buyerName: 'No Phone Verified',
+            buyerPhone: '+919876543210',
+          },
+          'valid-token',
+          true,
+          undefined,
+          undefined,
+          null,
+        ),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        ticketedService.createOrder(
+          userId,
+          {
+            eventId,
+            items: [{ ticketId, quantity: 1 }],
+            buyerName: 'Mismatched Phone',
+            buyerPhone: '+919999999999',
+          },
+          'valid-token',
+          true,
+          undefined,
+          undefined,
+          '+919876543210',
         ),
       ).rejects.toThrow(ForbiddenException);
     });
@@ -1086,11 +1143,13 @@ describe('OrdersService', () => {
             eventId,
             items: [{ ticketId, quantity: 1 }],
             buyerName: 'Admin Buyer',
-            buyerPhone: '9876543210',
+            buyerPhone: '+919876543210',
           },
           'valid-token',
           true,
           [role],
+          undefined,
+          '+919876543210',
         );
         expect(created.id).toBe(orderId);
 
@@ -1462,11 +1521,15 @@ describe('OrdersService', () => {
             { name: 'Standard', quantity: 1 },
           ],
           couponCode: 'ALPHA10',
-          communityAllocation: { maxTickets: 50, soldCount: 23, remaining: 27 },
-          eventTierRemaining: [
-            { name: 'VIP', totalCapacity: 30, soldCount: 12, remaining: 18 },
-            { name: 'Standard', totalCapacity: 70, soldCount: 21, remaining: 49 },
-          ],
+          communityAllocation: {
+            maxTickets: 50,
+            soldCount: 23,
+            remaining: 27,
+            tierCaps: [
+              { ticketName: 'VIP', maxTickets: 15, soldCount: 8, remaining: 7 },
+              { ticketName: 'Standard', maxTickets: 35, soldCount: 15, remaining: 20 },
+            ],
+          },
         }),
       } as unknown as TicketPdfService;
 
@@ -1500,7 +1563,15 @@ describe('OrdersService', () => {
           buyerName: 'Riya Sen',
           totalTicketsOrdered: 3,
           bookingId: 'MDAY-7777-8888',
-          communityAllocation: { maxTickets: 50, soldCount: 23, remaining: 27 },
+          communityAllocation: expect.objectContaining({
+            maxTickets: 50,
+            soldCount: 23,
+            remaining: 27,
+            tierCaps: [
+              { ticketName: 'VIP', maxTickets: 15, soldCount: 8, remaining: 7 },
+              { ticketName: 'Standard', maxTickets: 35, soldCount: 15, remaining: 20 },
+            ],
+          }),
         }),
       });
     });
@@ -1549,15 +1620,20 @@ describe('OrdersService', () => {
           totalTicketsOrdered: 2,
           tierBreakdown: [{ name: 'Gold', quantity: 2 }],
           couponCode: 'ALPHA10',
-          communityAllocation: { maxTickets: 20, soldCount: 5, remaining: 15 },
-          eventTierRemaining: [{ name: 'Gold', totalCapacity: 50, soldCount: 12, remaining: 38 }],
+          communityAllocation: {
+            maxTickets: 20,
+            soldCount: 5,
+            remaining: 15,
+            tierCaps: [{ ticketName: 'Gold', maxTickets: 20, soldCount: 5, remaining: 15 }],
+          },
         },
       });
 
       expect(communityBuilt.to).toBe('community@alpha.org');
       expect(communityBuilt.html).toContain('Riya Sen');
-      expect(communityBuilt.html).toContain('15');
-      expect(communityBuilt.html).toContain('38 left');
+      expect(communityBuilt.html).toContain('5 / 20 sold');
+      expect(communityBuilt.html).toContain('15 left');
+      expect(communityBuilt.html).not.toContain('Event Tier');
       expect(communityBuilt.html).not.toContain('pay_live_999');
       expect(communityBuilt.html).not.toContain('cid:');
     });

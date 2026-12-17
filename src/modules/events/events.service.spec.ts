@@ -767,6 +767,7 @@ describe('EventsService', () => {
         id: eligId,
         eventId,
         hostProfileId: 'hp-comm-uuid',
+        communityCode: 'K7P9M2XQ',
         isActive: true,
         maxTickets: 25,
         soldCount: 5,
@@ -829,6 +830,7 @@ describe('EventsService', () => {
       prisma.communityEventEligibility.findUnique.mockResolvedValueOnce({
         id: eligId,
         eventId,
+        communityCode: 'K7P9M2XQ',
         isActive: true,
         maxTickets: 10,
         soldCount: 10,
@@ -880,6 +882,7 @@ describe('EventsService', () => {
       prisma.communityEventEligibility.findUnique.mockResolvedValueOnce({
         id: eligId,
         eventId,
+        communityCode: 'K7P9M2XQ',
         isActive: false,
         maxTickets: 25,
         soldCount: 5,
@@ -887,6 +890,31 @@ describe('EventsService', () => {
       });
       await expect(service.getTicketedEventTickets(slug, accessToken)).rejects.toThrow(
         ForbiddenException,
+      );
+
+      // Rotated / changed communityCode invalidates previously issued tokens
+      const rotatedEligibility = {
+        id: eligId,
+        eventId,
+        hostProfileId: 'hp-comm-uuid',
+        communityCode: 'NEWCODE99',
+        isActive: true,
+        maxTickets: 25,
+        soldCount: 5,
+        ticketCaps: [],
+        hostProfile: { communityName: 'Mumbai Trekkers', displayName: 'MT' },
+      };
+      prisma.communityEventEligibility.findUnique.mockResolvedValueOnce(rotatedEligibility);
+      await expect(service.getTicketedEventTickets(slug, accessToken)).rejects.toThrow(
+        new ForbiddenException(
+          'Sorry, the community code has been changed. Please enter the new code.',
+        ),
+      );
+      prisma.communityEventEligibility.findUnique.mockResolvedValueOnce(rotatedEligibility);
+      await expect(service.assertCommunityAccessForOrder(eventId, accessToken)).rejects.toThrow(
+        new ForbiddenException(
+          'Sorry, the community code has been changed. Please enter the new code.',
+        ),
       );
     });
 
@@ -941,6 +969,7 @@ describe('EventsService', () => {
       prisma.communityEventEligibility.findUnique.mockResolvedValueOnce({
         id: eligId,
         eventId,
+        communityCode: 'K7P9M2XQ',
         isActive: true,
         maxTickets: null,
         soldCount: 4,

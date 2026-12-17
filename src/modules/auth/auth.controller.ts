@@ -16,6 +16,7 @@ import {
 import { AuthService } from './auth.service';
 import { RegisterDto } from './dto/register.dto';
 import { CompleteProfileDto } from './dto/complete-profile.dto';
+import { SendEmailOtpDto, VerifyEmailOtpDto } from './dto/verify-contact.dto';
 import { GetUser } from '../../common/decorators/get-user.decorator';
 import { Public } from '../../common/decorators/public.decorator';
 
@@ -309,8 +310,77 @@ export class AuthController {
     },
   })
   @ApiNotFoundResponse({ description: 'No DB record found. User must register first.' })
-  getMe(@GetUser('uid') firebaseUid: string) {
-    return this.authService.getMe(firebaseUid);
+  getMe(
+    @GetUser()
+    tokenUser: {
+      uid: string;
+      phone?: string;
+      emailVerified?: boolean;
+      provider?: string;
+    },
+  ) {
+    return this.authService.getMe(tokenUser.uid, tokenUser);
+  }
+
+  @Post('sync-phone')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Sync Firebase-verified phone number onto the authenticated user profile',
+    description:
+      'Reads the verified phone number from the Firebase JWT (after client-side linkWithPhoneNumber) and saves it uniquely onto the user record.',
+  })
+  syncPhone(
+    @GetUser()
+    tokenUser: {
+      uid: string;
+      email?: string;
+      phone?: string;
+      provider: string;
+      emailVerified?: boolean;
+    },
+  ) {
+    return this.authService.syncPhone(tokenUser);
+  }
+
+  @Post('email-otp/send')
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Send a 6-digit email verification OTP to link an email to a phone-signed-up account',
+  })
+  sendEmailOtp(
+    @GetUser()
+    tokenUser: {
+      uid: string;
+      email?: string;
+      phone?: string;
+      provider: string;
+      emailVerified?: boolean;
+    },
+    @Body() dto: SendEmailOtpDto,
+  ) {
+    return this.authService.sendEmailOtp(tokenUser, dto.email);
+  }
+
+  @Post('email-otp/verify')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Verify a 6-digit email OTP and attach the verified email to the same Firebase + Postgres account',
+  })
+  verifyEmailOtp(
+    @GetUser()
+    tokenUser: {
+      uid: string;
+      email?: string;
+      phone?: string;
+      provider: string;
+      emailVerified?: boolean;
+    },
+    @Body() dto: VerifyEmailOtpDto,
+  ) {
+    return this.authService.verifyEmailOtp(tokenUser, dto.email, dto.otp, dto.fullName);
   }
 
   @Get('check-phone')

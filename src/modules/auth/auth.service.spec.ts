@@ -1,7 +1,10 @@
+import * as crypto from 'crypto';
+import * as firebaseAdmin from 'firebase-admin';
 import { Test } from '@nestjs/testing';
 import {
   BadRequestException,
   ConflictException,
+  HttpException,
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
@@ -9,6 +12,8 @@ import { getQueueToken } from '@nestjs/bull';
 import { AuthService, TokenUser } from './auth.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CryptoService } from '../../common/crypto/crypto.service';
+import { RedisService } from '../../common/redis/redis.service';
+import { MailService } from '../../common/mail/mail.service';
 import { ConsentService } from '../consent/consent.service';
 import { StorageService } from '../../common/storage/storage.service';
 import { TeamAccessService } from '../../common/team-access/team-access.service';
@@ -46,6 +51,23 @@ const mockTeamAccessService = {
   getBrandProfileIds: jest.fn().mockResolvedValue([]),
 };
 const mockNotificationsService = { create: jest.fn().mockResolvedValue(undefined) };
+const makeRedisMock = () => {
+  const store = new Map<string, any>();
+  return {
+    get: jest.fn(async (k: string) => store.get(k) ?? null),
+    set: jest.fn(async (k: string, v: any) => {
+      store.set(k, v);
+    }),
+    exists: jest.fn(async (k: string) => (store.has(k) ? 1 : 0)),
+    del: jest.fn(async (k: string) => {
+      store.delete(k);
+    }),
+    _store: store,
+  };
+};
+const mockMailService = {
+  sendEmailVerificationOtp: jest.fn().mockResolvedValue(undefined),
+};
 
 const tokenUser: TokenUser = {
   uid: 'firebase-uid-1',
@@ -72,9 +94,12 @@ const createdUser = {
 describe('AuthService', () => {
   let service: AuthService;
   let prisma: ReturnType<typeof makePrisma>;
+  let redisMock: ReturnType<typeof makeRedisMock>;
 
   beforeEach(async () => {
     prisma = makePrisma();
+    redisMock = makeRedisMock();
+    jest.clearAllMocks();
 
     const module = await Test.createTestingModule({
       providers: [
@@ -86,6 +111,8 @@ describe('AuthService', () => {
         { provide: getQueueToken('mail'), useValue: mockMailQueue },
         { provide: TeamAccessService, useValue: mockTeamAccessService },
         { provide: NotificationsService, useValue: mockNotificationsService },
+        { provide: RedisService, useValue: redisMock },
+        { provide: MailService, useValue: mockMailService },
       ],
     }).compile();
 
@@ -502,6 +529,135 @@ describe('AuthService', () => {
           }),
         }),
       );
+    });
+  });
+
+  // ── syncPhone, sendEmailOtp, verifyEmailOtp & verification flags ──────────
+
+  describe('syncPhone(), email OTP, and getMe() verification flags', () => {
+    const fbAuthMock = {
+      getUserByEmail: jest.fn(),
+      updateUser: jest.fn(),
+    };
+
+    beforeEach(() => {
+      jest.spyOn(firebaseAdmin, 'auth').mockReturnValue(fbAuthMock as any);
+      fbAuthMock.getUserByEmail.mockReset();
+      fbAuthMock.updateUser.mockReset();
+    });
+
+    it('syncPhone rejects missing JWT phone and duplicate phone across users, otherwise saves phone', async () => {
+      await expect(service.syncPhone({ uid: 'fb-1', provider: 'google.com' })).rejects.toThrow(
+        BadRequestException,
+      );
+
+      prisma.user.findUnique.mockResolvedValue({ id: 'u-1', phone: null });
+      prisma.user.findFirst.mockResolvedValue({ id: 'u-other' });
+      await expect(
+        service.syncPhone({ uid: 'fb-1', phone: '+919876543210', provider: 'google.com' }),
+      ).rejects.toThrow(ConflictException);
+
+      prisma.user.findFirst.mockResolvedValue(null);
+      prisma.user.update.mockResolvedValue({ id: 'u-1', phone: '+919876543210' });
+      const res = await service.syncPhone({
+        uid: 'fb-1',
+        phone: '+91 98765-43210',
+        provider: 'google.com',
+      });
+      expect(res).toEqual({ phone: '+919876543210', phoneVerified: true });
+      expect(prisma.user.update).toHaveBeenCalledWith({
+        where: { id: 'u-1' },
+        data: { phone: '+919876543210' },
+      });
+    });
+
+    it('sendEmailOtp rejects locked emails and duplicates in Postgres or Firebase, enforces cooldown, and hashes OTP in Redis', async () => {
+      await expect(
+        service.sendEmailOtp({ uid: 'fb-1', provider: 'google.com', emailVerified: true }, 'a@b.com'),
+      ).rejects.toThrow(BadRequestException);
+
+      prisma.user.findUnique.mockResolvedValue({ id: 'u-1' });
+      prisma.user.findFirst.mockResolvedValue({ id: 'u-other' });
+      await expect(
+        service.sendEmailOtp({ uid: 'fb-1', phone: '+919876543210', provider: 'phone' }, 'taken@example.com'),
+      ).rejects.toThrow(ConflictException);
+
+      prisma.user.findFirst.mockResolvedValue(null);
+      fbAuthMock.getUserByEmail.mockResolvedValue({ uid: 'fb-other' });
+      await expect(
+        service.sendEmailOtp({ uid: 'fb-1', phone: '+919876543210', provider: 'phone' }, 'fb@example.com'),
+      ).rejects.toThrow(ConflictException);
+
+      fbAuthMock.getUserByEmail.mockRejectedValue({ code: 'auth/user-not-found' });
+      const sent = await service.sendEmailOtp(
+        { uid: 'fb-1', phone: '+919876543210', provider: 'phone' },
+        '  NewUser@Example.com ',
+      );
+      expect(sent.cooldownSeconds).toBe(45);
+      expect(mockMailService.sendEmailVerificationOtp).toHaveBeenCalledTimes(1);
+
+      await expect(
+        service.sendEmailOtp({ uid: 'fb-1', phone: '+919876543210', provider: 'phone' }, 'newuser@example.com'),
+      ).rejects.toThrow(HttpException);
+    });
+
+    it('verifyEmailOtp checks OTP hash, updates Firebase emailVerified=true, upgrades Meetday User name, and locks email', async () => {
+      prisma.user.findUnique.mockResolvedValue({ id: 'u-1', firstName: 'Meetday', lastName: 'User' });
+      prisma.user.findFirst.mockResolvedValue(null);
+      fbAuthMock.getUserByEmail.mockRejectedValue({ code: 'auth/user-not-found' });
+      fbAuthMock.updateUser.mockResolvedValue({});
+
+      const otp = '482910';
+      const hash = crypto.createHash('sha256').update(otp).digest('hex');
+      redisMock._store.set('email_otp:code:u-1:newuser@example.com', { hash, attempts: 0 });
+
+      await expect(
+        service.verifyEmailOtp(
+          { uid: 'fb-1', phone: '+919876543210', provider: 'phone' },
+          'newuser@example.com',
+          '000000',
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      const res = await service.verifyEmailOtp(
+        { uid: 'fb-1', phone: '+919876543210', provider: 'phone' },
+        'newuser@example.com',
+        otp,
+        'Adrita Guha',
+      );
+      expect(res).toEqual({ verified: true, email: 'newuser@example.com' });
+      expect(fbAuthMock.updateUser).toHaveBeenCalledWith('fb-1', {
+        email: 'newuser@example.com',
+        emailVerified: true,
+      });
+      expect(prisma.user.update).toHaveBeenCalledWith({
+        where: { id: 'u-1' },
+        data: { email: 'newuser@example.com', firstName: 'Adrita', lastName: 'Guha' },
+      });
+    });
+
+    it('getMe reports emailVerified and phoneVerified accurately when tokenUser is provided', async () => {
+      prisma.user.findUnique.mockResolvedValue({
+        ...createdUser,
+        phone: '+919876543210',
+        userProfile: null,
+        adminRole: null,
+        hostProfile: null,
+        brandProfile: null,
+        spaceProfile: null,
+        attendeeProfile: null,
+      });
+
+      const res = await service.getMe('firebase-uid-1', {
+        phone: '+919876543210',
+        emailVerified: true,
+        provider: 'google.com',
+      });
+      expect(res).toMatchObject({
+        emailVerified: true,
+        phoneVerified: true,
+        authProvider: 'google.com',
+      });
     });
   });
 });

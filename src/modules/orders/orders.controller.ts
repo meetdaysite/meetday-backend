@@ -254,6 +254,7 @@ Rate-limited to **10 requests per minute** per user.
     @Headers('idempotency-key') idempotencyKey?: string,
     @GetUser('emailVerified') emailVerified?: boolean,
     @GetUser('roles') userRoles?: string[],
+    @GetUser('phone') verifiedPhone?: string,
   ) {
     return this.ordersService.createOrder(
       userId,
@@ -262,6 +263,7 @@ Rate-limited to **10 requests per minute** per user.
       emailVerified === true,
       userRoles,
       idempotencyKey,
+      verifiedPhone ?? null,
     );
   }
 

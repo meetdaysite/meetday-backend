@@ -130,6 +130,7 @@ export class OrdersService {
     emailVerified = false,
     userRoles?: string[],
     idempotencyKey?: string,
+    verifiedPhone?: string | null,
   ) {
     const normalizedIdempotencyKey =
       idempotencyKey?.trim() && idempotencyKey.trim().length <= 128
@@ -224,6 +225,10 @@ export class OrdersService {
       if (emailVerified !== true) {
         throw new ForbiddenException('Please verify your email address before purchasing tickets');
       }
+      const normalizedVerifiedPhone = verifiedPhone?.trim().replace(/[\s\-()]/g, '') ?? '';
+      if (!normalizedVerifiedPhone || !/^\+[1-9]\d{6,14}$/.test(normalizedVerifiedPhone)) {
+        throw new ForbiddenException('Please verify your phone number before purchasing tickets');
+      }
 
       const effectiveEndDate = event.endDate ?? event.eventDate;
       const eventCutoff = effectiveEndDate
@@ -317,16 +322,17 @@ export class OrdersService {
       if (!trimmedName) {
         throw new BadRequestException('Buyer name is required');
       }
-      const trimmedPhone = dto.buyerPhone?.trim();
-      if (!trimmedPhone || !/^\+?[0-9\s\-()]{7,20}$/.test(trimmedPhone)) {
-        throw new BadRequestException('Valid phone number is required');
+      const normalizedVerifiedPhone = verifiedPhone?.trim().replace(/[\s\-()]/g, '') ?? '';
+      const trimmedPhone = dto.buyerPhone?.trim().replace(/[\s\-()]/g, '') ?? '';
+      if (!trimmedPhone || trimmedPhone !== normalizedVerifiedPhone) {
+        throw new ForbiddenException('Please verify your phone number before purchasing tickets');
       }
       if (!buyer.email) {
         throw new BadRequestException('Verified account email is required');
       }
       resolvedBuyerName = trimmedName;
       buyerEmail = buyer.email;
-      resolvedBuyerPhone = trimmedPhone;
+      resolvedBuyerPhone = normalizedVerifiedPhone;
     }
 
     // Duplicate attendee email check across all group attendees in this order
@@ -605,6 +611,25 @@ export class OrdersService {
           }
           taxAmount = Math.round((paidNetSubtotal + platformFee) * gstRate * 100) / 100;
           totalAmount = Math.round((netSubtotal + platformFee + taxAmount) * 100) / 100;
+        }
+
+        if (
+          isTicketedOnly &&
+          buyer.firstName === 'Meetday' &&
+          buyer.lastName === 'User' &&
+          resolvedBuyerName &&
+          (tx as any).user?.update
+        ) {
+          const nameParts = resolvedBuyerName.split(/\s+/).filter(Boolean);
+          if (nameParts.length > 0) {
+            await (tx as any).user.update({
+              where: { id: userId },
+              data: {
+                firstName: nameParts[0].slice(0, 50),
+                lastName: nameParts.slice(1).join(' ').slice(0, 50),
+              },
+            });
+          }
         }
 
         return tx.order.create({

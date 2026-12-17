@@ -35,6 +35,7 @@ import { brandInterestTemplate } from './templates/brand-interest.template';
 import { announcementTemplate } from './templates/announcement.template';
 import { unreadChatMessageTemplate } from './templates/unread-chat-message.template';
 import { teamInviteTemplate } from './templates/team-invite.template';
+import { emailVerificationOtpTemplate } from './templates/email-verification-otp.template';
 
 import { StorageService } from '../storage/storage.service';
 
@@ -374,5 +375,19 @@ export class MailService {
       `Venue changed: ${eventTitle} — Meetday`,
       eventVenueChangedTemplate(firstName, eventTitle, venueName, fullAddress, city),
     );
+  }
+
+  async sendEmailVerificationOtp(to: string, otp: string): Promise<void> {
+    const { error } = await this.resend.emails.send({
+      from: this.from,
+      to,
+      subject: `${otp} is your Meetday verification code`,
+      html: emailVerificationOtpTemplate(otp),
+    });
+    if (error) {
+      this.logger.error(`Failed to send email verification OTP to ${to}: ${error.message}`);
+      throw new Error(`Could not send verification email: ${error.message}`);
+    }
+    this.logger.log(`Email verification OTP sent to ${to}`);
   }
 }

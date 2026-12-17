@@ -1321,9 +1321,45 @@ export class EventsService {
     return this.configService?.get<number>('ticketing.accessTokenTtlSeconds') ?? 7200;
   }
 
+  private hashCommunityCode(code: string): string {
+    return crypto.createHash('sha256').update(code).digest('base64url');
+  }
+
+  private assertActiveEligibilityAndCode(
+    eligibility: {
+      id: string;
+      eventId: string;
+      isActive: boolean;
+      communityCode?: string | null;
+    } | null,
+    expectedEventId: string,
+    tokenCodeHash: string,
+  ) {
+    if (
+      !eligibility ||
+      eligibility.eventId !== expectedEventId ||
+      !eligibility.isActive ||
+      !eligibility.communityCode
+    ) {
+      throw new ForbiddenException('Community access is no longer active');
+    }
+    const expectedHash = this.hashCommunityCode(eligibility.communityCode);
+    const providedBuf = Buffer.from(tokenCodeHash);
+    const expectedBuf = Buffer.from(expectedHash);
+    if (
+      providedBuf.length !== expectedBuf.length ||
+      !crypto.timingSafeEqual(providedBuf, expectedBuf)
+    ) {
+      throw new ForbiddenException(
+        'Sorry, the community code has been changed. Please enter the new code.',
+      );
+    }
+  }
+
   private signCommunityAccessToken(payload: {
     eventId: string;
     eligibilityId: string;
+    codeHash: string;
     iat: number;
     exp: number;
   }): string {
@@ -1340,6 +1376,7 @@ export class EventsService {
   private verifyCommunityAccessToken(token?: string): {
     eventId: string;
     eligibilityId: string;
+    codeHash: string;
     exp: number;
   } {
     if (!token || typeof token !== 'string') {
@@ -1364,7 +1401,12 @@ export class EventsService {
       throw new UnauthorizedException('Invalid community access token');
     }
 
-    let parsed: { eventId?: unknown; eligibilityId?: unknown; exp?: unknown };
+    let parsed: {
+      eventId?: unknown;
+      eligibilityId?: unknown;
+      codeHash?: unknown;
+      exp?: unknown;
+    };
     try {
       parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
     } catch {
@@ -1374,6 +1416,7 @@ export class EventsService {
     if (
       typeof parsed.eventId !== 'string' ||
       typeof parsed.eligibilityId !== 'string' ||
+      typeof parsed.codeHash !== 'string' ||
       typeof parsed.exp !== 'number'
     ) {
       throw new UnauthorizedException('Invalid community access token');
@@ -1386,6 +1429,7 @@ export class EventsService {
     return {
       eventId: parsed.eventId,
       eligibilityId: parsed.eligibilityId,
+      codeHash: parsed.codeHash,
       exp: parsed.exp,
     };
   }
@@ -1547,6 +1591,7 @@ export class EventsService {
     const accessToken = this.signCommunityAccessToken({
       eventId: event.id,
       eligibilityId: matched.id,
+      codeHash: this.hashCommunityCode(matched.communityCode),
       iat: nowSec,
       exp,
     });
@@ -1601,6 +1646,7 @@ export class EventsService {
         id: true,
         eventId: true,
         hostProfileId: true,
+        communityCode: true,
         isActive: true,
         maxTickets: true,
         soldCount: true,
@@ -1620,9 +1666,7 @@ export class EventsService {
       },
     });
 
-    if (!eligibility || eligibility.eventId !== event.id || !eligibility.isActive) {
-      throw new ForbiddenException('Community access is no longer active');
-    }
+    this.assertActiveEligibilityAndCode(eligibility, event.id, payload.codeHash);
 
     const remainingCap =
       eligibility.maxTickets !== null
@@ -1715,7 +1759,7 @@ export class EventsService {
    * scoped to a different event, or backed by an inactive eligibility record.
    */
   async assertCommunityAccessForOrder(eventId: string, accessToken?: string) {
-    let payload: { eventId: string; eligibilityId: string; exp: number };
+    let payload: { eventId: string; eligibilityId: string; codeHash: string; exp: number };
     try {
       payload = this.verifyCommunityAccessToken(accessToken);
     } catch (err) {
@@ -1756,21 +1800,20 @@ export class EventsService {
       },
     });
 
-    if (!eligibility || eligibility.eventId !== eventId || !eligibility.isActive) {
-      throw new ForbiddenException('Community access is no longer active');
-    }
+    this.assertActiveEligibilityAndCode(eligibility, eventId, payload.codeHash);
 
+    const activeEligibility = eligibility!;
     return {
-      id: eligibility.id,
-      eventId: eligibility.eventId,
-      hostProfileId: eligibility.hostProfileId,
-      communityCode: eligibility.communityCode,
-      maxTickets: eligibility.maxTickets,
-      soldCount: eligibility.soldCount,
-      ticketCaps: eligibility.ticketCaps ?? [],
+      id: activeEligibility.id,
+      eventId: activeEligibility.eventId,
+      hostProfileId: activeEligibility.hostProfileId,
+      communityCode: activeEligibility.communityCode,
+      maxTickets: activeEligibility.maxTickets,
+      soldCount: activeEligibility.soldCount,
+      ticketCaps: activeEligibility.ticketCaps ?? [],
       communityName:
-        eligibility.hostProfile.communityName ||
-        eligibility.hostProfile.displayName ||
+        activeEligibility.hostProfile.communityName ||
+        activeEligibility.hostProfile.displayName ||
         'Community Partner',
       maxQuantityPerOrder: this.getMaxQuantityPerOrder(),
     };

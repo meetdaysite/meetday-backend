@@ -1,9 +1,15 @@
+import * as crypto from 'crypto';
+import * as firebaseAdmin from 'firebase-admin';
 import {
   BadRequestException,
   ConflictException,
+  HttpException,
+  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
+  ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bull';
@@ -12,6 +18,8 @@ import { ConsentType, Gender, Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { StorageService } from '../../common/storage/storage.service';
 import { CryptoService } from '../../common/crypto/crypto.service';
+import { RedisService } from '../../common/redis/redis.service';
+import { MailService } from '../../common/mail/mail.service';
 import { ConsentService } from '../consent/consent.service';
 import { RegisterDto } from './dto/register.dto';
 import { CompleteProfileDto } from './dto/complete-profile.dto';
@@ -26,6 +34,7 @@ export interface TokenUser {
   displayName?: string;  // from Google / Apple token
   avatarUrl?: string;    // from Google / Apple token
   provider: string;
+  emailVerified?: boolean;
 }
 
 @Injectable()
@@ -40,6 +49,8 @@ export class AuthService {
     @InjectQueue('mail') private readonly mailQueue: Queue,
     private readonly teamAccessService: TeamAccessService,
     private readonly notificationsService: NotificationsService,
+    @Optional() private readonly redis?: RedisService,
+    @Optional() private readonly mailService?: MailService,
   ) {}
 
   // Notifies all admins (bell icon) when someone joins a Brand/Community as a team member —
@@ -926,7 +937,10 @@ export class AuthService {
     });
   }
 
-  async getMe(firebaseUid: string) {
+  async getMe(
+    firebaseUid: string,
+    tokenUser?: { phone?: string; emailVerified?: boolean; provider?: string },
+  ) {
     const user = await this.prisma.user.findUnique({
       where: { firebaseUid },
       select: {
@@ -975,7 +989,254 @@ export class AuthService {
       avatarUrl: user.avatarUrl
         ? await this.storageService.getPresignedDownloadUrl(user.avatarUrl)
         : null,
+      ...(tokenUser
+        ? {
+            emailVerified: Boolean(tokenUser.emailVerified),
+            phoneVerified: Boolean(tokenUser.phone && (!user.phone || user.phone === tokenUser.phone)),
+            authProvider: tokenUser.provider ?? null,
+          }
+        : {}),
     };
+  }
+
+  private normalizeE164Phone(raw?: string | null): string | null {
+    if (!raw) return null;
+    const compact = raw.trim().replace(/[\s\-()]/g, '');
+    return /^\+[1-9]\d{6,14}$/.test(compact) ? compact : null;
+  }
+
+  private hashOtp(otp: string): string {
+    return crypto.createHash('sha256').update(otp).digest('hex');
+  }
+
+  private async assertEmailAvailableForUser(
+    normalizedEmail: string,
+    currentUserId: string,
+    currentFirebaseUid: string,
+  ): Promise<void> {
+    const pgConflict = await this.prisma.user.findFirst({
+      where: {
+        email: normalizedEmail,
+        deletedAt: null,
+        NOT: { id: currentUserId },
+      },
+      select: { id: true },
+    });
+    if (pgConflict) {
+      throw new ConflictException(
+        'An account with this email already exists. Please sign in with Google instead.',
+      );
+    }
+
+    try {
+      const fbUser = await firebaseAdmin.auth().getUserByEmail(normalizedEmail);
+      if (fbUser && fbUser.uid !== currentFirebaseUid) {
+        throw new ConflictException(
+          'An account with this email already exists. Please sign in with Google instead.',
+        );
+      }
+    } catch (err: any) {
+      if (err instanceof ConflictException) throw err;
+      if (err?.code !== 'auth/user-not-found' && err?.code !== 'app/no-app') {
+        this.logger.warn(`Firebase getUserByEmail check failed: ${err?.message ?? err}`);
+      }
+    }
+  }
+
+  async syncPhone(tokenUser: TokenUser): Promise<{ phone: string; phoneVerified: boolean }> {
+    const verifiedPhone = this.normalizeE164Phone(tokenUser.phone);
+    if (!verifiedPhone) {
+      throw new BadRequestException('Verified phone number not found in Firebase session');
+    }
+
+    const currentUser = await this.prisma.user.findUnique({
+      where: { firebaseUid: tokenUser.uid },
+      select: { id: true, phone: true },
+    });
+    if (!currentUser) {
+      throw new NotFoundException('User not found. Please register first.');
+    }
+
+    const conflict = await this.prisma.user.findFirst({
+      where: {
+        phone: verifiedPhone,
+        deletedAt: null,
+        NOT: { id: currentUser.id },
+      },
+      select: { id: true },
+    });
+    if (conflict) {
+      throw new ConflictException(
+        'This phone number is already linked to another account. Please sign in with this phone number instead.',
+      );
+    }
+
+    if (currentUser.phone !== verifiedPhone) {
+      try {
+        await this.prisma.user.update({
+          where: { id: currentUser.id },
+          data: { phone: verifiedPhone },
+        });
+      } catch (err) {
+        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+          throw new ConflictException(
+            'This phone number is already linked to another account. Please sign in with this phone number instead.',
+          );
+        }
+        throw err;
+      }
+    }
+
+    return { phone: verifiedPhone, phoneVerified: true };
+  }
+
+  async sendEmailOtp(
+    tokenUser: TokenUser,
+    rawEmail: string,
+  ): Promise<{ message: string; expiresInSeconds: number; cooldownSeconds: number }> {
+    if (tokenUser.emailVerified === true) {
+      throw new BadRequestException('Your email address is already verified and locked.');
+    }
+    if (!this.redis || !this.mailService) {
+      throw new ServiceUnavailableException('Email verification service is temporarily unavailable');
+    }
+
+    const normalizedEmail = rawEmail.trim().toLowerCase();
+    const currentUser = await this.prisma.user.findUnique({
+      where: { firebaseUid: tokenUser.uid },
+      select: { id: true },
+    });
+    if (!currentUser) {
+      throw new NotFoundException('User not found. Please register first.');
+    }
+
+    await this.assertEmailAvailableForUser(normalizedEmail, currentUser.id, tokenUser.uid);
+
+    const cooldownKey = `email_otp:cooldown:${currentUser.id}:${normalizedEmail}`;
+    const onCooldown = await this.redis.exists(cooldownKey);
+    if (onCooldown) {
+      throw new HttpException(
+        'Please wait a few seconds before requesting another verification code.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const otpKey = `email_otp:code:${currentUser.id}:${normalizedEmail}`;
+
+    await this.redis.set(otpKey, { hash: this.hashOtp(otp), attempts: 0 }, 600);
+    await this.redis.set(cooldownKey, '1', 45);
+    await this.mailService.sendEmailVerificationOtp(normalizedEmail, otp);
+
+    return {
+      message: 'Verification code sent to your email.',
+      expiresInSeconds: 600,
+      cooldownSeconds: 45,
+    };
+  }
+
+  async verifyEmailOtp(
+    tokenUser: TokenUser,
+    rawEmail: string,
+    otp: string,
+    fullName?: string,
+  ): Promise<{ verified: boolean; email: string }> {
+    if (tokenUser.emailVerified === true) {
+      throw new BadRequestException('Your email address is already verified and locked.');
+    }
+    if (!this.redis) {
+      throw new ServiceUnavailableException('Email verification service is temporarily unavailable');
+    }
+
+    const normalizedEmail = rawEmail.trim().toLowerCase();
+    const currentUser = await this.prisma.user.findUnique({
+      where: { firebaseUid: tokenUser.uid },
+      select: { id: true, firstName: true, lastName: true },
+    });
+    if (!currentUser) {
+      throw new NotFoundException('User not found. Please register first.');
+    }
+
+    const otpKey = `email_otp:code:${currentUser.id}:${normalizedEmail}`;
+    const cooldownKey = `email_otp:cooldown:${currentUser.id}:${normalizedEmail}`;
+    const record = await this.redis.get<{ hash: string; attempts: number }>(otpKey);
+
+    if (!record || typeof record.hash !== 'string') {
+      throw new BadRequestException('Verification code expired or not found. Please request a new code.');
+    }
+    if ((record.attempts ?? 0) >= 5) {
+      await this.redis.del(otpKey);
+      throw new HttpException(
+        'Too many incorrect attempts. Please request a new verification code.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    const expectedBuf = Buffer.from(record.hash, 'hex');
+    const providedBuf = Buffer.from(this.hashOtp(otp), 'hex');
+    const isMatch =
+      providedBuf.length === expectedBuf.length && crypto.timingSafeEqual(providedBuf, expectedBuf);
+
+    if (!isMatch) {
+      const nextAttempts = (record.attempts ?? 0) + 1;
+      if (nextAttempts >= 5) {
+        await this.redis.del(otpKey);
+        throw new HttpException(
+          'Too many incorrect attempts. Please request a new verification code.',
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+      await this.redis.set(otpKey, { hash: record.hash, attempts: nextAttempts }, 600);
+      throw new BadRequestException('Incorrect verification code. Please check and try again.');
+    }
+
+    await this.assertEmailAvailableForUser(normalizedEmail, currentUser.id, tokenUser.uid);
+
+    try {
+      await firebaseAdmin.auth().updateUser(tokenUser.uid, {
+        email: normalizedEmail,
+        emailVerified: true,
+      });
+    } catch (err: any) {
+      if (err?.code === 'auth/email-already-exists') {
+        throw new ConflictException(
+          'An account with this email already exists. Please sign in with Google instead.',
+        );
+      }
+      throw err;
+    }
+
+    const nameUpdate: { firstName?: string; lastName?: string } = {};
+    const trimmedName = fullName?.trim();
+    if (
+      trimmedName &&
+      currentUser.firstName === 'Meetday' &&
+      currentUser.lastName === 'User'
+    ) {
+      const parts = trimmedName.split(/\s+/).filter(Boolean);
+      if (parts.length > 0) {
+        nameUpdate.firstName = parts[0].slice(0, 50);
+        nameUpdate.lastName = parts.slice(1).join(' ').slice(0, 50);
+      }
+    }
+
+    try {
+      await this.prisma.user.update({
+        where: { id: currentUser.id },
+        data: { email: normalizedEmail, ...nameUpdate },
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        throw new ConflictException(
+          'An account with this email already exists. Please sign in with Google instead.',
+        );
+      }
+      throw err;
+    }
+
+    await Promise.all([this.redis.del(otpKey), this.redis.del(cooldownKey)]);
+
+    return { verified: true, email: normalizedEmail };
   }
 
   async checkPhoneExists(phone: string): Promise<{ exists: boolean }> {

@@ -98,12 +98,6 @@ export interface CommunitySaleEmailData {
       remaining: number | null;
     }>;
   };
-  eventTierRemaining: Array<{
-    name: string;
-    totalCapacity: number;
-    soldCount: number;
-    remaining: number;
-  }>;
 }
 
 export async function generateTicketQrDataUrl(ticketCode: string): Promise<string> {
@@ -512,7 +506,7 @@ export class TicketPdfService {
             venueName: true,
             city: true,
             tickets: {
-              select: { id: true, name: true, totalCapacity: true, soldCount: true },
+              select: { id: true, name: true },
               orderBy: { createdAt: 'asc' },
             },
           },
@@ -566,17 +560,20 @@ export class TicketPdfService {
     const capByTicketId = new Map(
       (order.communityEligibility.ticketCaps ?? []).map((cap) => [cap.ticketId, cap]),
     );
-    const tierCaps = order.event.tickets.map((t) => {
-      const cap = capByTicketId.get(t.id);
-      const capMax = cap?.maxTickets ?? null;
-      const capSold = cap?.soldCount ?? 0;
-      return {
-        ticketName: t.name,
-        maxTickets: capMax,
-        soldCount: capSold,
-        remaining: capMax !== null ? Math.max(0, capMax - capSold) : null,
-      };
-    });
+    const tierCaps = order.event.tickets
+      .map((t) => {
+        const cap = capByTicketId.get(t.id);
+        const capMax = cap?.maxTickets ?? null;
+        const capSold = cap?.soldCount ?? 0;
+        if (capMax === 0 && capSold === 0) return null;
+        return {
+          ticketName: t.name,
+          maxTickets: capMax,
+          soldCount: capSold,
+          remaining: capMax !== null ? Math.max(0, capMax - capSold) : null,
+        };
+      })
+      .filter((row): row is NonNullable<typeof row> => row !== null);
 
     return {
       orderId: order.id,
@@ -600,12 +597,6 @@ export class TicketPdfService {
         remaining,
         tierCaps,
       },
-      eventTierRemaining: order.event.tickets.map((t) => ({
-        name: t.name,
-        totalCapacity: t.totalCapacity,
-        soldCount: t.soldCount,
-        remaining: Math.max(0, t.totalCapacity - t.soldCount),
-      })),
     };
   }
 }

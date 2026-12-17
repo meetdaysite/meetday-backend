@@ -229,7 +229,6 @@ export class OrderMailProcessor {
               ? { tierCaps: saleData.communityAllocation.tierCaps }
               : {}),
           },
-          eventTierRemaining: saleData.eventTierRemaining,
         },
       });
     } catch (error) {
