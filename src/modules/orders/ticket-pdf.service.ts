@@ -352,7 +352,10 @@ export class TicketPdfService {
       communityName,
       coverBase64,
       dateStamp,
-      bookerEmail: order.user.email ?? null,
+      bookerEmail:
+        attendees.find((a) => a.email)?.email ??
+        order.user.email ??
+        null,
       attendees,
     };
   }
@@ -443,7 +446,10 @@ export class TicketPdfService {
     return {
       orderId: order.id,
       bookingId: order.bookingId,
-      buyerEmail: order.user.email ?? null,
+      buyerEmail:
+        order.items.flatMap((i) => i.attendees).find((a) => a.email)?.email ??
+        order.user.email ??
+        null,
       buyerName,
       communityName,
       eventTitle: order.event.title,

@@ -1011,6 +1011,43 @@ describe('OrdersService', () => {
       ).rejects.toThrow(ForbiddenException);
     });
 
+    it('uses TicketedBuyerProfile verifiedEmail and verifiedPhone even when User.email and JWT emailVerified/phone are absent', async () => {
+      prisma.user.findUnique.mockResolvedValue({
+        id: userId,
+        firstName: 'Meetday',
+        lastName: 'User',
+        email: null,
+        phone: null,
+      });
+      prisma.ticketedBuyerProfile = {
+        findUnique: jest.fn().mockResolvedValue({
+          verifiedEmail: 'ticketing.only@example.com',
+          verifiedPhone: '+918481815738',
+          fullName: 'Ashmit C',
+        }),
+      };
+
+      const created = await ticketedService.createOrder(
+        userId,
+        {
+          eventId,
+          items: [{ ticketId, quantity: 1 }],
+          buyerName: 'Ashmit C',
+          buyerPhone: '+918481815738',
+        },
+        'valid-token',
+        false,
+        undefined,
+        undefined,
+        null,
+      );
+
+      expect(created.buyerPhone).toBe('+918481815738');
+      const itemData = (created.items as any).create[0];
+      expect(itemData.attendees.create[0].email).toBe('ticketing.only@example.com');
+      delete prisma.ticketedBuyerProfile;
+    });
+
     it('handleCapturedPaymentWebhook returns already_confirmed on double-confirmation without mutating state', async () => {
       prisma.order.findUnique.mockResolvedValue({
         id: orderId,

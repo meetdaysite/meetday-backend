@@ -214,6 +214,12 @@ export class OrdersService {
         }
       | null = null;
 
+    let ticketedBuyerProfile: {
+      verifiedEmail: string | null;
+      verifiedPhone: string | null;
+      fullName: string | null;
+    } | null = null;
+
     if (isTicketedOnly) {
       if (!this.eventsService) {
         throw new ForbiddenException('Valid community access token required');
@@ -222,10 +228,20 @@ export class OrdersService {
         event.id,
         communityAccessToken,
       );
-      if (emailVerified !== true) {
+      ticketedBuyerProfile = (this.prisma as any).ticketedBuyerProfile?.findUnique
+        ? await (this.prisma as any).ticketedBuyerProfile.findUnique({
+            where: { userId },
+            select: { verifiedEmail: true, verifiedPhone: true, fullName: true },
+          })
+        : null;
+
+      const effectiveVerifiedEmail =
+        ticketedBuyerProfile?.verifiedEmail ?? (emailVerified === true ? buyer.email : null);
+      if (!effectiveVerifiedEmail) {
         throw new ForbiddenException('Please verify your email address before purchasing tickets');
       }
-      const normalizedVerifiedPhone = verifiedPhone?.trim().replace(/[\s\-()]/g, '') ?? '';
+      const rawVerifiedPhone = ticketedBuyerProfile?.verifiedPhone ?? verifiedPhone ?? '';
+      const normalizedVerifiedPhone = rawVerifiedPhone.trim().replace(/[\s\-()]/g, '');
       if (!normalizedVerifiedPhone || !/^\+[1-9]\d{6,14}$/.test(normalizedVerifiedPhone)) {
         throw new ForbiddenException('Please verify your phone number before purchasing tickets');
       }
@@ -322,17 +338,25 @@ export class OrdersService {
       if (!trimmedName) {
         throw new BadRequestException('Buyer name is required');
       }
-      const normalizedVerifiedPhone = verifiedPhone?.trim().replace(/[\s\-()]/g, '') ?? '';
+      const effectiveVerifiedPhone = (
+        ticketedBuyerProfile?.verifiedPhone ??
+        verifiedPhone ??
+        ''
+      )
+        .trim()
+        .replace(/[\s\-()]/g, '');
       const trimmedPhone = dto.buyerPhone?.trim().replace(/[\s\-()]/g, '') ?? '';
-      if (!trimmedPhone || trimmedPhone !== normalizedVerifiedPhone) {
+      if (!trimmedPhone || trimmedPhone !== effectiveVerifiedPhone) {
         throw new ForbiddenException('Please verify your phone number before purchasing tickets');
       }
-      if (!buyer.email) {
+      const effectiveVerifiedEmail =
+        ticketedBuyerProfile?.verifiedEmail ?? (emailVerified === true ? buyer.email : null);
+      if (!effectiveVerifiedEmail) {
         throw new BadRequestException('Verified account email is required');
       }
       resolvedBuyerName = trimmedName;
-      buyerEmail = buyer.email;
-      resolvedBuyerPhone = normalizedVerifiedPhone;
+      buyerEmail = effectiveVerifiedEmail;
+      resolvedBuyerPhone = effectiveVerifiedPhone;
     }
 
     // Duplicate attendee email check across all group attendees in this order
@@ -613,22 +637,32 @@ export class OrdersService {
           totalAmount = Math.round((netSubtotal + platformFee + taxAmount) * 100) / 100;
         }
 
-        if (
-          isTicketedOnly &&
-          buyer.firstName === 'Meetday' &&
-          buyer.lastName === 'User' &&
-          resolvedBuyerName &&
-          (tx as any).user?.update
-        ) {
-          const nameParts = resolvedBuyerName.split(/\s+/).filter(Boolean);
-          if (nameParts.length > 0) {
-            await (tx as any).user.update({
-              where: { id: userId },
-              data: {
-                firstName: nameParts[0].slice(0, 50),
-                lastName: nameParts.slice(1).join(' ').slice(0, 50),
-              },
+        if (isTicketedOnly && resolvedBuyerName) {
+          if (
+            ticketedBuyerProfile &&
+            !ticketedBuyerProfile.fullName &&
+            (tx as any).ticketedBuyerProfile?.update
+          ) {
+            await (tx as any).ticketedBuyerProfile.update({
+              where: { userId },
+              data: { fullName: resolvedBuyerName.slice(0, 100) },
             });
+          }
+          if (
+            buyer.firstName === 'Meetday' &&
+            buyer.lastName === 'User' &&
+            (tx as any).user?.update
+          ) {
+            const nameParts = resolvedBuyerName.split(/\s+/).filter(Boolean);
+            if (nameParts.length > 0) {
+              await (tx as any).user.update({
+                where: { id: userId },
+                data: {
+                  firstName: nameParts[0].slice(0, 50),
+                  lastName: nameParts.slice(1).join(' ').slice(0, 50),
+                },
+              });
+            }
           }
         }
 
@@ -1316,11 +1350,16 @@ export class OrdersService {
       })),
     );
 
+    const buyerEmail =
+      order.items.flatMap((i) => i.attendees).find((a) => a.email)?.email ??
+      order.user.email ??
+      null;
+
     return {
       orderId: order.id,
       bookingId: order.bookingId,
       status: order.status,
-      buyerEmail: order.user.email ?? null,
+      buyerEmail,
       ticketEmailSentAt: order.ticketEmailSentAt,
       event: order.event,
       tickets,

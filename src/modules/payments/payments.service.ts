@@ -80,7 +80,7 @@ export class PaymentsService implements OnModuleInit {
               where: { cancelledAt: null },
               take: 1,
               orderBy: { isLead: 'desc' },
-              select: { fullName: true },
+              select: { fullName: true, email: true },
             },
           },
         },
@@ -110,10 +110,11 @@ export class PaymentsService implements OnModuleInit {
     if (amountInPaise < 100)
       throw new BadRequestException('Order amount is below the minimum chargeable amount');
 
-    const leadAttendeeName = order.items?.[0]?.attendees?.[0]?.fullName?.trim();
+    const leadAttendee = order.items?.[0]?.attendees?.[0];
+    const leadAttendeeName = leadAttendee?.fullName?.trim();
     const userFullName = [order.user?.firstName, order.user?.lastName].filter(Boolean).join(' ').trim();
     const prefillName = leadAttendeeName || userFullName || undefined;
-    const prefillEmail = order.user?.email?.trim() || undefined;
+    const prefillEmail = leadAttendee?.email?.trim() || order.user?.email?.trim() || undefined;
     const prefillContact = order.buyerPhone?.trim() || order.user?.phone?.trim() || undefined;
     const prefill =
       prefillName || prefillEmail || prefillContact

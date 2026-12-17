@@ -10,6 +10,7 @@ import {
   NotFoundException,
   Optional,
   ServiceUnavailableException,
+  UnauthorizedException,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bull';
@@ -937,10 +938,7 @@ export class AuthService {
     });
   }
 
-  async getMe(
-    firebaseUid: string,
-    tokenUser?: { phone?: string; emailVerified?: boolean; provider?: string },
-  ) {
+  async getMe(firebaseUid: string) {
     const user = await this.prisma.user.findUnique({
       where: { firebaseUid },
       select: {
@@ -989,13 +987,6 @@ export class AuthService {
       avatarUrl: user.avatarUrl
         ? await this.storageService.getPresignedDownloadUrl(user.avatarUrl)
         : null,
-      ...(tokenUser
-        ? {
-            emailVerified: Boolean(tokenUser.emailVerified),
-            phoneVerified: Boolean(tokenUser.phone && (!user.phone || user.phone === tokenUser.phone)),
-            authProvider: tokenUser.provider ?? null,
-          }
-        : {}),
     };
   }
 
@@ -1009,110 +1000,298 @@ export class AuthService {
     return crypto.createHash('sha256').update(otp).digest('hex');
   }
 
-  private async assertEmailAvailableForUser(
-    normalizedEmail: string,
-    currentUserId: string,
-    currentFirebaseUid: string,
-  ): Promise<void> {
-    const pgConflict = await this.prisma.user.findFirst({
-      where: {
-        email: normalizedEmail,
-        deletedAt: null,
-        NOT: { id: currentUserId },
-      },
-      select: { id: true },
-    });
-    if (pgConflict) {
-      throw new ConflictException(
-        'An account with this email already exists. Please sign in with Google instead.',
-      );
-    }
-
-    try {
-      const fbUser = await firebaseAdmin.auth().getUserByEmail(normalizedEmail);
-      if (fbUser && fbUser.uid !== currentFirebaseUid) {
-        throw new ConflictException(
-          'An account with this email already exists. Please sign in with Google instead.',
-        );
-      }
-    } catch (err: any) {
-      if (err instanceof ConflictException) throw err;
-      if (err?.code !== 'auth/user-not-found' && err?.code !== 'app/no-app') {
-        this.logger.warn(`Firebase getUserByEmail check failed: ${err?.message ?? err}`);
-      }
-    }
+  private maskEmail(email: string): string {
+    const [local, domain] = email.split('@');
+    if (!domain) return email;
+    const visible = local.length <= 2 ? local[0] ?? '' : local.slice(0, 2);
+    return `${visible}***@${domain}`;
   }
 
-  async syncPhone(tokenUser: TokenUser): Promise<{ phone: string; phoneVerified: boolean }> {
-    const verifiedPhone = this.normalizeE164Phone(tokenUser.phone);
-    if (!verifiedPhone) {
-      throw new BadRequestException('Verified phone number not found in Firebase session');
+  private maskPhone(phone: string): string {
+    if (phone.length <= 4) return phone;
+    return `${phone.slice(0, 3)}••••${phone.slice(-4)}`;
+  }
+
+  private async ensureTicketedUserAndProfile(tokenUser: TokenUser, fullName?: string) {
+    const tokenEmail =
+      tokenUser.emailVerified && tokenUser.email ? tokenUser.email.trim().toLowerCase() : null;
+    const tokenPhone = this.normalizeE164Phone(tokenUser.phone);
+
+    // Enforce uniqueness strictly across ticketed_buyer_profiles BEFORE creating or linking,
+    // so entity accounts (HOST/BRAND/SPACE) using the same email or phone are ignored while
+    // duplicate ticketing registrations using another login method are cleanly blocked.
+    if (tokenEmail) {
+      const emailOwner = await this.prisma.ticketedBuyerProfile.findUnique({
+        where: { verifiedEmail: tokenEmail },
+        select: {
+          userId: true,
+          verifiedPhone: true,
+          user: { select: { firebaseUid: true } },
+        },
+      });
+      if (emailOwner && emailOwner.user.firebaseUid !== tokenUser.uid) {
+        const phoneHint = emailOwner.verifiedPhone
+          ? ` (with phone ${this.maskPhone(emailOwner.verifiedPhone)})`
+          : '';
+        throw new ConflictException(
+          `This email is already registered for ticketing${phoneHint}. Please sign in with that phone number instead.`,
+        );
+      }
     }
 
-    const currentUser = await this.prisma.user.findUnique({
+    if (tokenPhone) {
+      const phoneOwner = await this.prisma.ticketedBuyerProfile.findUnique({
+        where: { verifiedPhone: tokenPhone },
+        select: {
+          userId: true,
+          verifiedEmail: true,
+          user: { select: { firebaseUid: true } },
+        },
+      });
+      if (phoneOwner && phoneOwner.user.firebaseUid !== tokenUser.uid) {
+        const emailHint = phoneOwner.verifiedEmail
+          ? ` under ${this.maskEmail(phoneOwner.verifiedEmail)}`
+          : '';
+        throw new ConflictException(
+          `This phone number is already registered for ticketing${emailHint}. Please sign in with that account instead.`,
+        );
+      }
+    }
+
+    let user = await this.prisma.user.findUnique({
       where: { firebaseUid: tokenUser.uid },
-      select: { id: true, phone: true },
+      select: { id: true, firstName: true, lastName: true, email: true, phone: true },
     });
-    if (!currentUser) {
-      throw new NotFoundException('User not found. Please register first.');
-    }
 
-    const conflict = await this.prisma.user.findFirst({
-      where: {
-        phone: verifiedPhone,
-        deletedAt: null,
-        NOT: { id: currentUser.id },
-      },
-      select: { id: true },
-    });
-    if (conflict) {
-      throw new ConflictException(
-        'This phone number is already linked to another account. Please sign in with this phone number instead.',
-      );
-    }
+    if (!user) {
+      const userRole = await this.prisma.role.findUniqueOrThrow({ where: { name: 'USER' } });
+      const rawName = fullName?.trim() || tokenUser.displayName?.trim() || '';
+      const nameParts = rawName.split(/\s+/).filter(Boolean);
+      const firstName = (nameParts[0] || tokenEmail?.split('@')[0] || 'Meetday').slice(0, 50);
+      const lastName = (nameParts.slice(1).join(' ') || 'User').slice(0, 50);
 
-    if (currentUser.phone !== verifiedPhone) {
+      // Only persist email/phone onto shared `users` when unused by existing entity rows so
+      // creating a ticketing entry never clashes with Community/Brand/Space accounts.
+      const [emailTakenInUsers, phoneTakenInUsers] = await Promise.all([
+        tokenEmail
+          ? this.prisma.user.findFirst({ where: { email: tokenEmail, deletedAt: null }, select: { id: true } })
+          : Promise.resolve(null),
+        tokenPhone
+          ? this.prisma.user.findFirst({ where: { phone: tokenPhone, deletedAt: null }, select: { id: true } })
+          : Promise.resolve(null),
+      ]);
+
       try {
-        await this.prisma.user.update({
-          where: { id: currentUser.id },
-          data: { phone: verifiedPhone },
+        user = await this.prisma.user.create({
+          data: {
+            firebaseUid: tokenUser.uid,
+            email: emailTakenInUsers ? null : tokenEmail,
+            phone: phoneTakenInUsers ? null : tokenPhone,
+            firstName,
+            lastName,
+            avatarUrl: tokenUser.avatarUrl ?? null,
+            roleId: userRole.id,
+          },
+          select: { id: true, firstName: true, lastName: true, email: true, phone: true },
+        });
+      } catch (err) {
+        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+          const raced = await this.prisma.user.findUnique({
+            where: { firebaseUid: tokenUser.uid },
+            select: { id: true, firstName: true, lastName: true, email: true, phone: true },
+          });
+          if (raced) {
+            user = raced;
+          } else {
+            user = await this.prisma.user.create({
+              data: {
+                firebaseUid: tokenUser.uid,
+                email: null,
+                phone: null,
+                firstName,
+                lastName,
+                avatarUrl: tokenUser.avatarUrl ?? null,
+                roleId: userRole.id,
+              },
+              select: { id: true, firstName: true, lastName: true, email: true, phone: true },
+            });
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    const userFullName = [user.firstName, user.lastName].filter(Boolean).join(' ').trim();
+    const cleanUserFullName =
+      userFullName && userFullName !== 'Meetday User' ? userFullName : null;
+    const seedFullName =
+      fullName?.trim() || cleanUserFullName || tokenUser.displayName?.trim() || null;
+
+    let tp = await this.prisma.ticketedBuyerProfile.findUnique({
+      where: { userId: user.id },
+    });
+
+    if (!tp) {
+      try {
+        tp = await this.prisma.ticketedBuyerProfile.create({
+          data: {
+            userId: user.id,
+            verifiedEmail: tokenEmail,
+            emailVerifiedAt: tokenEmail ? new Date() : null,
+            verifiedPhone: tokenPhone,
+            phoneVerifiedAt: tokenPhone ? new Date() : null,
+            fullName: seedFullName,
+          },
         });
       } catch (err) {
         if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
           throw new ConflictException(
-            'This phone number is already linked to another account. Please sign in with this phone number instead.',
+            'This email or phone number is already registered for ticketing under another account.',
           );
         }
         throw err;
       }
+    } else {
+      const updates: {
+        verifiedEmail?: string;
+        emailVerifiedAt?: Date;
+        verifiedPhone?: string;
+        phoneVerifiedAt?: Date;
+        fullName?: string;
+      } = {};
+      if (!tp.verifiedEmail && tokenEmail) {
+        updates.verifiedEmail = tokenEmail;
+        updates.emailVerifiedAt = new Date();
+      }
+      if (!tp.verifiedPhone && tokenPhone) {
+        updates.verifiedPhone = tokenPhone;
+        updates.phoneVerifiedAt = new Date();
+      }
+      if (!tp.fullName && seedFullName) {
+        updates.fullName = seedFullName;
+      }
+      if (Object.keys(updates).length > 0) {
+        try {
+          tp = await this.prisma.ticketedBuyerProfile.update({
+            where: { userId: user.id },
+            data: updates,
+          });
+        } catch (err) {
+          if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+            throw new ConflictException(
+              'This email or phone number is already registered for ticketing under another account.',
+            );
+          }
+          throw err;
+        }
+      }
     }
 
-    return { phone: verifiedPhone, phoneVerified: true };
+    return { user, tp };
   }
 
-  async sendEmailOtp(
+  async bootstrapTicketedBuyer(tokenUser: TokenUser, fullName?: string) {
+    const { user, tp } = await this.ensureTicketedUserAndProfile(tokenUser, fullName);
+    return {
+      userId: user.id,
+      verifiedEmail: tp.verifiedEmail,
+      verifiedPhone: tp.verifiedPhone,
+      emailVerified: Boolean(tp.verifiedEmail),
+      phoneVerified: Boolean(tp.verifiedPhone),
+      fullName: tp.fullName,
+      // Pre-fill convenience only for pre-existing buyers who entered an unverified phone earlier
+      savedPhoneHint: !tp.verifiedPhone ? user.phone ?? null : null,
+    };
+  }
+
+  async verifyTicketedPhone(
+    tokenUser: TokenUser,
+    phoneProofToken: string,
+    fullName?: string,
+  ): Promise<{ verifiedPhone: string; phoneVerified: boolean; fullName: string | null }> {
+    let decodedProof: firebaseAdmin.auth.DecodedIdToken;
+    try {
+      decodedProof = await firebaseAdmin.auth().verifyIdToken(phoneProofToken);
+    } catch {
+      throw new UnauthorizedException('Phone verification proof expired. Please verify OTP again.');
+    }
+
+    const verifiedPhone = this.normalizeE164Phone(decodedProof.phone_number);
+    if (!verifiedPhone) {
+      throw new BadRequestException('Verified phone number missing from Firebase proof.');
+    }
+
+    const { user, tp } = await this.ensureTicketedUserAndProfile(tokenUser, fullName);
+    if (tp.verifiedPhone) {
+      if (tp.verifiedPhone === verifiedPhone) {
+        return { verifiedPhone, phoneVerified: true, fullName: tp.fullName };
+      }
+      throw new BadRequestException('Your verified phone number is already locked for ticketing.');
+    }
+
+    const conflict = await this.prisma.ticketedBuyerProfile.findFirst({
+      where: { verifiedPhone, NOT: { userId: user.id } },
+      select: { verifiedEmail: true },
+    });
+    if (conflict) {
+      const hint = conflict.verifiedEmail ? ` under ${this.maskEmail(conflict.verifiedEmail)}` : '';
+      throw new ConflictException(
+        `This phone number is already registered for ticketing${hint}. Please sign in with that account instead.`,
+      );
+    }
+
+    const trimmedName = fullName?.trim();
+    try {
+      const updated = await this.prisma.ticketedBuyerProfile.update({
+        where: { userId: user.id },
+        data: {
+          verifiedPhone,
+          phoneVerifiedAt: new Date(),
+          ...(trimmedName && !tp.fullName ? { fullName: trimmedName.slice(0, 100) } : {}),
+        },
+      });
+      return {
+        verifiedPhone: updated.verifiedPhone!,
+        phoneVerified: true,
+        fullName: updated.fullName,
+      };
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        throw new ConflictException(
+          'This phone number is already registered for ticketing under another account.',
+        );
+      }
+      throw err;
+    }
+  }
+
+  async sendTicketedEmailOtp(
     tokenUser: TokenUser,
     rawEmail: string,
   ): Promise<{ message: string; expiresInSeconds: number; cooldownSeconds: number }> {
-    if (tokenUser.emailVerified === true) {
-      throw new BadRequestException('Your email address is already verified and locked.');
-    }
     if (!this.redis || !this.mailService) {
       throw new ServiceUnavailableException('Email verification service is temporarily unavailable');
     }
 
-    const normalizedEmail = rawEmail.trim().toLowerCase();
-    const currentUser = await this.prisma.user.findUnique({
-      where: { firebaseUid: tokenUser.uid },
-      select: { id: true },
-    });
-    if (!currentUser) {
-      throw new NotFoundException('User not found. Please register first.');
+    const { user, tp } = await this.ensureTicketedUserAndProfile(tokenUser);
+    if (tp.verifiedEmail) {
+      throw new BadRequestException('Your email address is already verified and locked for ticketing.');
     }
 
-    await this.assertEmailAvailableForUser(normalizedEmail, currentUser.id, tokenUser.uid);
+    const normalizedEmail = rawEmail.trim().toLowerCase();
+    const conflict = await this.prisma.ticketedBuyerProfile.findFirst({
+      where: { verifiedEmail: normalizedEmail, NOT: { userId: user.id } },
+      select: { verifiedPhone: true },
+    });
+    if (conflict) {
+      const phoneHint = conflict.verifiedPhone ? ` (${this.maskPhone(conflict.verifiedPhone)})` : '';
+      throw new ConflictException(
+        `This email is already registered for ticketing${phoneHint}. Please sign in with Google or that phone number instead.`,
+      );
+    }
 
-    const cooldownKey = `email_otp:cooldown:${currentUser.id}:${normalizedEmail}`;
+    const cooldownKey = `ticketed_email_otp:cooldown:${user.id}:${normalizedEmail}`;
     const onCooldown = await this.redis.exists(cooldownKey);
     if (onCooldown) {
       throw new HttpException(
@@ -1122,7 +1301,7 @@ export class AuthService {
     }
 
     const otp = crypto.randomInt(100000, 1000000).toString();
-    const otpKey = `email_otp:code:${currentUser.id}:${normalizedEmail}`;
+    const otpKey = `ticketed_email_otp:code:${user.id}:${normalizedEmail}`;
 
     await this.redis.set(otpKey, { hash: this.hashOtp(otp), attempts: 0 }, 600);
     await this.redis.set(cooldownKey, '1', 45);
@@ -1135,30 +1314,24 @@ export class AuthService {
     };
   }
 
-  async verifyEmailOtp(
+  async verifyTicketedEmailOtp(
     tokenUser: TokenUser,
     rawEmail: string,
     otp: string,
     fullName?: string,
-  ): Promise<{ verified: boolean; email: string }> {
-    if (tokenUser.emailVerified === true) {
-      throw new BadRequestException('Your email address is already verified and locked.');
-    }
+  ): Promise<{ verifiedEmail: string; emailVerified: boolean; fullName: string | null }> {
     if (!this.redis) {
       throw new ServiceUnavailableException('Email verification service is temporarily unavailable');
     }
 
-    const normalizedEmail = rawEmail.trim().toLowerCase();
-    const currentUser = await this.prisma.user.findUnique({
-      where: { firebaseUid: tokenUser.uid },
-      select: { id: true, firstName: true, lastName: true },
-    });
-    if (!currentUser) {
-      throw new NotFoundException('User not found. Please register first.');
+    const { user, tp } = await this.ensureTicketedUserAndProfile(tokenUser, fullName);
+    if (tp.verifiedEmail) {
+      throw new BadRequestException('Your email address is already verified and locked for ticketing.');
     }
 
-    const otpKey = `email_otp:code:${currentUser.id}:${normalizedEmail}`;
-    const cooldownKey = `email_otp:cooldown:${currentUser.id}:${normalizedEmail}`;
+    const normalizedEmail = rawEmail.trim().toLowerCase();
+    const otpKey = `ticketed_email_otp:code:${user.id}:${normalizedEmail}`;
+    const cooldownKey = `ticketed_email_otp:cooldown:${user.id}:${normalizedEmail}`;
     const record = await this.redis.get<{ hash: string; attempts: number }>(otpKey);
 
     if (!record || typeof record.hash !== 'string') {
@@ -1190,53 +1363,41 @@ export class AuthService {
       throw new BadRequestException('Incorrect verification code. Please check and try again.');
     }
 
-    await this.assertEmailAvailableForUser(normalizedEmail, currentUser.id, tokenUser.uid);
-
-    try {
-      await firebaseAdmin.auth().updateUser(tokenUser.uid, {
-        email: normalizedEmail,
-        emailVerified: true,
-      });
-    } catch (err: any) {
-      if (err?.code === 'auth/email-already-exists') {
-        throw new ConflictException(
-          'An account with this email already exists. Please sign in with Google instead.',
-        );
-      }
-      throw err;
+    const conflict = await this.prisma.ticketedBuyerProfile.findFirst({
+      where: { verifiedEmail: normalizedEmail, NOT: { userId: user.id } },
+      select: { verifiedPhone: true },
+    });
+    if (conflict) {
+      const phoneHint = conflict.verifiedPhone ? ` (${this.maskPhone(conflict.verifiedPhone)})` : '';
+      throw new ConflictException(
+        `This email is already registered for ticketing${phoneHint}. Please sign in with that account instead.`,
+      );
     }
 
-    const nameUpdate: { firstName?: string; lastName?: string } = {};
     const trimmedName = fullName?.trim();
-    if (
-      trimmedName &&
-      currentUser.firstName === 'Meetday' &&
-      currentUser.lastName === 'User'
-    ) {
-      const parts = trimmedName.split(/\s+/).filter(Boolean);
-      if (parts.length > 0) {
-        nameUpdate.firstName = parts[0].slice(0, 50);
-        nameUpdate.lastName = parts.slice(1).join(' ').slice(0, 50);
-      }
-    }
-
     try {
-      await this.prisma.user.update({
-        where: { id: currentUser.id },
-        data: { email: normalizedEmail, ...nameUpdate },
+      const updated = await this.prisma.ticketedBuyerProfile.update({
+        where: { userId: user.id },
+        data: {
+          verifiedEmail: normalizedEmail,
+          emailVerifiedAt: new Date(),
+          ...(trimmedName && !tp.fullName ? { fullName: trimmedName.slice(0, 100) } : {}),
+        },
       });
+      await Promise.all([this.redis.del(otpKey), this.redis.del(cooldownKey)]);
+      return {
+        verifiedEmail: updated.verifiedEmail!,
+        emailVerified: true,
+        fullName: updated.fullName,
+      };
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
         throw new ConflictException(
-          'An account with this email already exists. Please sign in with Google instead.',
+          'This email is already registered for ticketing under another account.',
         );
       }
       throw err;
     }
-
-    await Promise.all([this.redis.del(otpKey), this.redis.del(cooldownKey)]);
-
-    return { verified: true, email: normalizedEmail };
   }
 
   async checkPhoneExists(phone: string): Promise<{ exists: boolean }> {

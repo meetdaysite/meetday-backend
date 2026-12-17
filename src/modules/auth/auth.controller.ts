@@ -16,7 +16,12 @@ import {
 import { AuthService } from './auth.service';
 import { RegisterDto } from './dto/register.dto';
 import { CompleteProfileDto } from './dto/complete-profile.dto';
-import { SendEmailOtpDto, VerifyEmailOtpDto } from './dto/verify-contact.dto';
+import {
+  BootstrapTicketedBuyerDto,
+  SendEmailOtpDto,
+  VerifyEmailOtpDto,
+  VerifyTicketedPhoneDto,
+} from './dto/verify-contact.dto';
 import { GetUser } from '../../common/decorators/get-user.decorator';
 import { Public } from '../../common/decorators/public.decorator';
 
@@ -310,46 +315,61 @@ export class AuthController {
     },
   })
   @ApiNotFoundResponse({ description: 'No DB record found. User must register first.' })
-  getMe(
-    @GetUser()
-    tokenUser: {
-      uid: string;
-      phone?: string;
-      emailVerified?: boolean;
-      provider?: string;
-    },
-  ) {
-    return this.authService.getMe(tokenUser.uid, tokenUser);
+  getMe(@GetUser('uid') firebaseUid: string) {
+    return this.authService.getMe(firebaseUid);
   }
 
-  @Post('sync-phone')
-  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Post('ticketed/bootstrap')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Sync Firebase-verified phone number onto the authenticated user profile',
-    description:
-      'Reads the verified phone number from the Firebase JWT (after client-side linkWithPhoneNumber) and saves it uniquely onto the user record.',
+    summary: 'Bootstrap or fetch isolated ticketing buyer identity',
   })
-  syncPhone(
+  bootstrapTicketedBuyer(
     @GetUser()
     tokenUser: {
       uid: string;
       email?: string;
       phone?: string;
+      displayName?: string;
+      avatarUrl?: string;
       provider: string;
       emailVerified?: boolean;
     },
+    @Body() dto: BootstrapTicketedBuyerDto,
   ) {
-    return this.authService.syncPhone(tokenUser);
+    return this.authService.bootstrapTicketedBuyer(tokenUser, dto.fullName);
   }
 
-  @Post('email-otp/send')
+  @Post('ticketed/verify-phone')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Verify and lock a ticketing phone number via an isolated Firebase OTP proof token',
+  })
+  verifyTicketedPhone(
+    @GetUser()
+    tokenUser: {
+      uid: string;
+      email?: string;
+      phone?: string;
+      displayName?: string;
+      avatarUrl?: string;
+      provider: string;
+      emailVerified?: boolean;
+    },
+    @Body() dto: VerifyTicketedPhoneDto,
+  ) {
+    return this.authService.verifyTicketedPhone(tokenUser, dto.phoneProofToken, dto.fullName);
+  }
+
+  @Post('ticketed/email-otp/send')
   @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Send a 6-digit email verification OTP to link an email to a phone-signed-up account',
+    summary: 'Send a 6-digit email OTP to verify and lock a ticketing email',
   })
-  sendEmailOtp(
+  sendTicketedEmailOtp(
     @GetUser()
     tokenUser: {
       uid: string;
@@ -360,16 +380,16 @@ export class AuthController {
     },
     @Body() dto: SendEmailOtpDto,
   ) {
-    return this.authService.sendEmailOtp(tokenUser, dto.email);
+    return this.authService.sendTicketedEmailOtp(tokenUser, dto.email);
   }
 
-  @Post('email-otp/verify')
+  @Post('ticketed/email-otp/verify')
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Verify a 6-digit email OTP and attach the verified email to the same Firebase + Postgres account',
+    summary: 'Verify a 6-digit email OTP and lock the ticketing email cleanly',
   })
-  verifyEmailOtp(
+  verifyTicketedEmailOtp(
     @GetUser()
     tokenUser: {
       uid: string;
@@ -380,7 +400,7 @@ export class AuthController {
     },
     @Body() dto: VerifyEmailOtpDto,
   ) {
-    return this.authService.verifyEmailOtp(tokenUser, dto.email, dto.otp, dto.fullName);
+    return this.authService.verifyTicketedEmailOtp(tokenUser, dto.email, dto.otp, dto.fullName);
   }
 
   @Get('check-phone')

@@ -36,6 +36,12 @@ function makePrisma() {
     hostProfile: { create: jest.fn() },
     brandProfile: { create: jest.fn() },
     spaceProfile: { create: jest.fn() },
+    ticketedBuyerProfile: {
+      findUnique: jest.fn(),
+      findFirst: jest.fn(),
+      create: jest.fn(),
+      update: jest.fn(),
+    },
     orderAttendee: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
   };
   prisma.$transaction = jest.fn().mockImplementation(async (fn: any) => fn(prisma));
@@ -532,131 +538,184 @@ describe('AuthService', () => {
     });
   });
 
-  // ── syncPhone, sendEmailOtp, verifyEmailOtp & verification flags ──────────
+  // ── Isolated TicketedBuyerProfile verification ────────────────────────────
 
-  describe('syncPhone(), email OTP, and getMe() verification flags', () => {
+  describe('bootstrapTicketedBuyer(), verifyTicketedPhone(), and ticketed email OTP', () => {
     const fbAuthMock = {
-      getUserByEmail: jest.fn(),
-      updateUser: jest.fn(),
+      verifyIdToken: jest.fn(),
     };
 
     beforeEach(() => {
       jest.spyOn(firebaseAdmin, 'auth').mockReturnValue(fbAuthMock as any);
-      fbAuthMock.getUserByEmail.mockReset();
-      fbAuthMock.updateUser.mockReset();
+      fbAuthMock.verifyIdToken.mockReset();
     });
 
-    it('syncPhone rejects missing JWT phone and duplicate phone across users, otherwise saves phone', async () => {
-      await expect(service.syncPhone({ uid: 'fb-1', provider: 'google.com' })).rejects.toThrow(
-        BadRequestException,
-      );
-
-      prisma.user.findUnique.mockResolvedValue({ id: 'u-1', phone: null });
-      prisma.user.findFirst.mockResolvedValue({ id: 'u-other' });
+    it('bootstrapTicketedBuyer decouples from Community/Brand/Space users and rejects duplicate ticketing entries', async () => {
+      // Conflict if another TicketedBuyerProfile already holds the same verified email
+      prisma.ticketedBuyerProfile.findUnique.mockResolvedValueOnce({
+        userId: 'other-buyer',
+        verifiedPhone: '+919999999999',
+        user: { firebaseUid: 'other-uid' },
+      });
       await expect(
-        service.syncPhone({ uid: 'fb-1', phone: '+919876543210', provider: 'google.com' }),
+        service.bootstrapTicketedBuyer({
+          uid: 'fb-google-1',
+          email: 'ashmit@gmail.com',
+          emailVerified: true,
+          provider: 'google.com',
+        }),
       ).rejects.toThrow(ConflictException);
 
-      prisma.user.findFirst.mockResolvedValue(null);
-      prisma.user.update.mockResolvedValue({ id: 'u-1', phone: '+919876543210' });
-      const res = await service.syncPhone({
-        uid: 'fb-1',
-        phone: '+91 98765-43210',
+      // Creates isolated User (leaving shared users.email null if taken by a Community/Brand account)
+      prisma.ticketedBuyerProfile.findUnique
+        .mockResolvedValueOnce(null) // verifiedEmail check
+        .mockResolvedValueOnce(null); // by userId lookup
+      prisma.user.findUnique.mockResolvedValueOnce(null);
+      prisma.role.findUniqueOrThrow.mockResolvedValue(userRole);
+      prisma.user.findFirst.mockResolvedValueOnce({ id: 'host-user-id' }); // email used by Host account
+      prisma.user.create.mockResolvedValueOnce({
+        id: 'u-tick-1',
+        firstName: 'Ashmit',
+        lastName: 'Chatterjee',
+        email: null,
+        phone: null,
+      });
+      prisma.ticketedBuyerProfile.create.mockResolvedValueOnce({
+        userId: 'u-tick-1',
+        verifiedEmail: 'ashmit@gmail.com',
+        verifiedPhone: null,
+        fullName: 'Ashmit Chatterjee',
+      });
+
+      const boot = await service.bootstrapTicketedBuyer({
+        uid: 'fb-google-1',
+        email: 'ashmit@gmail.com',
+        emailVerified: true,
+        displayName: 'Ashmit Chatterjee',
         provider: 'google.com',
       });
-      expect(res).toEqual({ phone: '+919876543210', phoneVerified: true });
-      expect(prisma.user.update).toHaveBeenCalledWith({
-        where: { id: 'u-1' },
-        data: { phone: '+919876543210' },
+      expect(boot).toEqual({
+        userId: 'u-tick-1',
+        verifiedEmail: 'ashmit@gmail.com',
+        verifiedPhone: null,
+        emailVerified: true,
+        phoneVerified: false,
+        fullName: 'Ashmit Chatterjee',
+        savedPhoneHint: null,
       });
+      expect(prisma.user.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ email: null }),
+        }),
+      );
     });
 
-    it('sendEmailOtp rejects locked emails and duplicates in Postgres or Firebase, enforces cooldown, and hashes OTP in Redis', async () => {
-      await expect(
-        service.sendEmailOtp({ uid: 'fb-1', provider: 'google.com', emailVerified: true }, 'a@b.com'),
-      ).rejects.toThrow(BadRequestException);
+    it('verifyTicketedPhone validates isolated phoneProofToken without colliding with Host/Brand users, and locks phone', async () => {
+      fbAuthMock.verifyIdToken.mockResolvedValue({ phone_number: '+918481815738' });
 
-      prisma.user.findUnique.mockResolvedValue({ id: 'u-1' });
-      prisma.user.findFirst.mockResolvedValue({ id: 'u-other' });
+      prisma.ticketedBuyerProfile.findUnique
+        .mockResolvedValueOnce(null) // verifiedEmail check
+        .mockResolvedValueOnce({
+          userId: 'u-1',
+          verifiedEmail: 'ashmit@gmail.com',
+          verifiedPhone: null,
+          fullName: 'Ashmit',
+        });
+      prisma.user.findUnique.mockResolvedValue({
+        id: 'u-1',
+        firstName: 'Ashmit',
+        lastName: 'C',
+        email: 'ashmit@gmail.com',
+        phone: null,
+      });
+
+      // Another ticketing buyer already claimed this phone -> 409 Conflict
+      prisma.ticketedBuyerProfile.findFirst.mockResolvedValueOnce({
+        verifiedEmail: 'existing@example.com',
+      });
       await expect(
-        service.sendEmailOtp({ uid: 'fb-1', phone: '+919876543210', provider: 'phone' }, 'taken@example.com'),
+        service.verifyTicketedPhone(
+          { uid: 'fb-1', email: 'ashmit@gmail.com', emailVerified: true, provider: 'google.com' },
+          'valid-proof-jwt-token-123456',
+        ),
       ).rejects.toThrow(ConflictException);
 
-      prisma.user.findFirst.mockResolvedValue(null);
-      fbAuthMock.getUserByEmail.mockResolvedValue({ uid: 'fb-other' });
-      await expect(
-        service.sendEmailOtp({ uid: 'fb-1', phone: '+919876543210', provider: 'phone' }, 'fb@example.com'),
-      ).rejects.toThrow(ConflictException);
+      // No ticketing conflict (even if a Host/Brand row uses this phone in `users`) -> succeeds!
+      prisma.ticketedBuyerProfile.findUnique
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          userId: 'u-1',
+          verifiedEmail: 'ashmit@gmail.com',
+          verifiedPhone: null,
+          fullName: 'Ashmit',
+        });
+      prisma.ticketedBuyerProfile.findFirst.mockResolvedValueOnce(null);
+      prisma.ticketedBuyerProfile.update.mockResolvedValueOnce({
+        verifiedPhone: '+918481815738',
+        fullName: 'Ashmit',
+      });
 
-      fbAuthMock.getUserByEmail.mockRejectedValue({ code: 'auth/user-not-found' });
-      const sent = await service.sendEmailOtp(
-        { uid: 'fb-1', phone: '+919876543210', provider: 'phone' },
-        '  NewUser@Example.com ',
+      const ok = await service.verifyTicketedPhone(
+        { uid: 'fb-1', email: 'ashmit@gmail.com', emailVerified: true, provider: 'google.com' },
+        'valid-proof-jwt-token-123456',
+      );
+      expect(ok).toEqual({
+        verifiedPhone: '+918481815738',
+        phoneVerified: true,
+        fullName: 'Ashmit',
+      });
+      expect(prisma.user.update).not.toHaveBeenCalled();
+    });
+
+    it('sendTicketedEmailOtp & verifyTicketedEmailOtp store verifiedEmail strictly on TicketedBuyerProfile with 45s cooldown & 5-attempt lock', async () => {
+      prisma.user.findUnique.mockResolvedValue({
+        id: 'u-phone',
+        firstName: 'Meetday',
+        lastName: 'User',
+        email: null,
+        phone: '+919999999999',
+      });
+      let storedTp: any = {
+        userId: 'u-phone',
+        verifiedEmail: null,
+        verifiedPhone: '+919999999999',
+        fullName: null,
+      };
+      prisma.ticketedBuyerProfile.findUnique.mockImplementation(async ({ where }: any) => {
+        if (where?.userId === 'u-phone') return storedTp;
+        return null;
+      });
+      prisma.ticketedBuyerProfile.findFirst.mockResolvedValue(null);
+
+      const sent = await service.sendTicketedEmailOtp(
+        { uid: 'fb-phone', phone: '+919999999999', provider: 'phone' },
+        'BrandEmailAlsoOk@Example.com',
       );
       expect(sent.cooldownSeconds).toBe(45);
       expect(mockMailService.sendEmailVerificationOtp).toHaveBeenCalledTimes(1);
 
-      await expect(
-        service.sendEmailOtp({ uid: 'fb-1', phone: '+919876543210', provider: 'phone' }, 'newuser@example.com'),
-      ).rejects.toThrow(HttpException);
-    });
-
-    it('verifyEmailOtp checks OTP hash, updates Firebase emailVerified=true, upgrades Meetday User name, and locks email', async () => {
-      prisma.user.findUnique.mockResolvedValue({ id: 'u-1', firstName: 'Meetday', lastName: 'User' });
-      prisma.user.findFirst.mockResolvedValue(null);
-      fbAuthMock.getUserByEmail.mockRejectedValue({ code: 'auth/user-not-found' });
-      fbAuthMock.updateUser.mockResolvedValue({});
-
-      const otp = '482910';
+      const otp = '654321';
       const hash = crypto.createHash('sha256').update(otp).digest('hex');
-      redisMock._store.set('email_otp:code:u-1:newuser@example.com', { hash, attempts: 0 });
+      redisMock._store.set('ticketed_email_otp:code:u-phone:brandemailalsook@example.com', {
+        hash,
+        attempts: 0,
+      });
 
-      await expect(
-        service.verifyEmailOtp(
-          { uid: 'fb-1', phone: '+919876543210', provider: 'phone' },
-          'newuser@example.com',
-          '000000',
-        ),
-      ).rejects.toThrow(BadRequestException);
+      prisma.ticketedBuyerProfile.update.mockImplementation(async ({ data }: any) => {
+        storedTp = { ...storedTp, ...data };
+        return storedTp;
+      });
 
-      const res = await service.verifyEmailOtp(
-        { uid: 'fb-1', phone: '+919876543210', provider: 'phone' },
-        'newuser@example.com',
+      const verified = await service.verifyTicketedEmailOtp(
+        { uid: 'fb-phone', phone: '+919999999999', provider: 'phone' },
+        'BrandEmailAlsoOk@Example.com',
         otp,
-        'Adrita Guha',
+        'Riya Sen',
       );
-      expect(res).toEqual({ verified: true, email: 'newuser@example.com' });
-      expect(fbAuthMock.updateUser).toHaveBeenCalledWith('fb-1', {
-        email: 'newuser@example.com',
+      expect(verified).toEqual({
+        verifiedEmail: 'brandemailalsook@example.com',
         emailVerified: true,
-      });
-      expect(prisma.user.update).toHaveBeenCalledWith({
-        where: { id: 'u-1' },
-        data: { email: 'newuser@example.com', firstName: 'Adrita', lastName: 'Guha' },
-      });
-    });
-
-    it('getMe reports emailVerified and phoneVerified accurately when tokenUser is provided', async () => {
-      prisma.user.findUnique.mockResolvedValue({
-        ...createdUser,
-        phone: '+919876543210',
-        userProfile: null,
-        adminRole: null,
-        hostProfile: null,
-        brandProfile: null,
-        spaceProfile: null,
-        attendeeProfile: null,
-      });
-
-      const res = await service.getMe('firebase-uid-1', {
-        phone: '+919876543210',
-        emailVerified: true,
-        provider: 'google.com',
-      });
-      expect(res).toMatchObject({
-        emailVerified: true,
-        phoneVerified: true,
-        authProvider: 'google.com',
+        fullName: 'Riya Sen',
       });
     });
   });

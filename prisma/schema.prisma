@@ -59,8 +59,9 @@ model User {
   pendingAdminRole       Role?     @relation("UserPendingAdminRole", fields: [pendingAdminRoleId], references: [id])
   adminInviteRequestedAt DateTime?
 
-  attendeeProfile AttendeeProfile?
-  hostProfile     HostProfile?     @relation("HostUser")
+  attendeeProfile      AttendeeProfile?
+  ticketedBuyerProfile TicketedBuyerProfile?
+  hostProfile          HostProfile?     @relation("HostUser")
   adminProfile    AdminProfile?
   brandProfile    BrandProfile?
   spaceProfile    SpaceProfile?
@@ -3809,4 +3810,19 @@ model BrandCommunityCollaborationDealReport {
   updatedAt             DateTime                        @updatedAt
 
   @@map("brand_community_collaboration_deal_reports")
+}
+
+model TicketedBuyerProfile {
+  id              String    @id @default(uuid())
+  userId          String    @unique
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  verifiedEmail   String?   @unique
+  verifiedPhone   String?   @unique
+  fullName        String?
+  emailVerifiedAt DateTime?
+  phoneVerifiedAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@map("ticketed_buyer_profiles")
 }
