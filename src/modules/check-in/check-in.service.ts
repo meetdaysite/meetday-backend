@@ -187,6 +187,134 @@ export class CheckInService {
     return { revokedCount: count };
   }
 
+  async createAdminStaffScannerSession(
+    adminUserId: string,
+    eventId: string,
+    dto: CreateScannerSessionDto,
+  ) {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: {
+        id: true,
+        kind: true,
+        title: true,
+        eventDate: true,
+        endDate: true,
+        startTime: true,
+        endTime: true,
+      },
+    });
+    if (!event) throw new NotFoundException('Event not found');
+    if (event.kind !== 'TICKETED_ONLY') {
+      throw new BadRequestException('Admin scanner sessions are only for Ticketed Events');
+    }
+
+    const now = new Date();
+    const eventEnd = getEventEndAt(event);
+    const minExpiry = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+    const eventExpiry = eventEnd ? new Date(eventEnd.getTime() + 60 * 60 * 1000) : minExpiry;
+    const expiresAt = eventExpiry > minExpiry ? eventExpiry : minExpiry;
+
+    const token = randomBytes(32).toString('hex');
+    const staffName = dto.name.trim();
+    const staffEmail = dto.email.trim();
+    const staffPhone = dto.phone?.trim() || null;
+    const label = dto.label?.trim() || null;
+
+    const session = await this.prisma.eventScannerSession.create({
+      data: {
+        eventId,
+        staffName,
+        staffEmail,
+        staffPhone,
+        label,
+        token,
+        expiresAt,
+        createdByUserId: adminUserId,
+      },
+    });
+
+    this.auditLogService.log({
+      actorId: adminUserId,
+      actorRole: 'ADMIN',
+      action: 'SCANNER_SESSION_CREATED',
+      entityType: 'SCANNER_SESSION',
+      entityId: session.id,
+      metadata: { eventId, staffEmail, label, expiresAt: session.expiresAt },
+    });
+
+    const scannerUrl = this.buildCommunityScannerUrl(session.token);
+
+    void this.mailService
+      .sendScannerInvite(staffEmail, staffName, event.title, scannerUrl, expiresAt)
+      .catch(() => {});
+
+    return {
+      ...session,
+      checkInCount: 0,
+      scannerUrl,
+    };
+  }
+
+  async listAdminScannerSessions(eventId: string) {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: { id: true, kind: true },
+    });
+    if (!event) throw new NotFoundException('Event not found');
+    if (event.kind !== 'TICKETED_ONLY') {
+      throw new BadRequestException('Admin scanner sessions are only for Ticketed Events');
+    }
+
+    const sessions = await this.prisma.eventScannerSession.findMany({
+      where: { eventId },
+      include: { _count: { select: { checkIns: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return sessions.map((s) => ({
+      ...s,
+      checkInCount: s._count.checkIns,
+      scannerUrl: this.buildCommunityScannerUrl(s.token),
+    }));
+  }
+
+  async deactivateAdminScannerSession(
+    adminUserId: string,
+    eventId: string,
+    sessionId: string,
+  ) {
+    const session = await this.prisma.eventScannerSession.findUnique({
+      where: { id: sessionId },
+      include: { event: { select: { id: true, kind: true } } },
+    });
+    if (!session || session.eventId !== eventId) {
+      throw new NotFoundException('Scanner session not found');
+    }
+    if (session.event.kind !== 'TICKETED_ONLY') {
+      throw new BadRequestException('Admin scanner sessions are only for Ticketed Events');
+    }
+    if (!session.isActive) {
+      throw new BadRequestException('Session is already inactive');
+    }
+
+    const updated = await this.prisma.eventScannerSession.update({
+      where: { id: sessionId },
+      data: { isActive: false },
+    });
+
+    this.auditLogService.log({
+      actorId: adminUserId,
+      actorRole: 'ADMIN',
+      action: 'SCANNER_SESSION_CREATED',
+      entityType: 'SCANNER_SESSION',
+      entityId: session.id,
+      metadata: { action: 'DEACTIVATED', eventId, staffEmail: session.staffEmail },
+    });
+
+    return updated;
+  }
+
   async createScannerSession(hostUserId: string, eventId: string, dto: CreateScannerSessionDto) {
     const event = await this.prisma.event.findUnique({
       where: { id: eventId },

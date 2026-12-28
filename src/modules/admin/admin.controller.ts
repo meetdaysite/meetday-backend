@@ -34,6 +34,7 @@ import { AdminService } from './admin.service';
 import { ReviewsService } from '../reviews/reviews.service';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { CheckInService } from '../check-in/check-in.service';
+import { CreateScannerSessionDto } from '../check-in/dto/create-scanner-session.dto';
 import { QueryAuditLogDto } from '../audit-log/dto/query-audit-log.dto';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -1396,6 +1397,42 @@ export class AdminController {
     @GetUser('id') adminId: string,
   ) {
     return this.checkInService.revokeAdminScannerSessions(adminId, id);
+  }
+
+  @Get('events/:id/scanner-sessions')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR')
+  @ApiOperation({
+    summary: 'List all approved scanner sessions for a Ticketed Event',
+  })
+  listAdminScannerSessions(@Param('id', ParseUUIDPipe) id: string) {
+    return this.checkInService.listAdminScannerSessions(id);
+  }
+
+  @Post('events/:id/scanner-sessions')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @ApiOperation({
+    summary: 'Approve and invite a staff/volunteer scanner for a Ticketed Event',
+  })
+  createAdminStaffScannerSession(
+    @Param('id', ParseUUIDPipe) id: string,
+    @GetUser('id') adminId: string,
+    @Body() dto: CreateScannerSessionDto,
+  ) {
+    return this.checkInService.createAdminStaffScannerSession(adminId, id, dto);
+  }
+
+  @Patch('events/:id/scanner-sessions/:sessionId/deactivate')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Disable/revoke a single approved scanner session for a Ticketed Event',
+  })
+  deactivateAdminScannerSession(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('sessionId', ParseUUIDPipe) sessionId: string,
+    @GetUser('id') adminId: string,
+  ) {
+    return this.checkInService.deactivateAdminScannerSession(adminId, id, sessionId);
   }
 
   @Get('events/:id/community-reports')
