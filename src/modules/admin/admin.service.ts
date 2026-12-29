@@ -431,6 +431,8 @@ export class AdminService {
     if (query.search) {
       where.OR = [
         { displayName: { contains: query.search, mode: 'insensitive' } },
+        { communityName: { contains: query.search, mode: 'insensitive' } },
+        { communityProfile: { name: { contains: query.search, mode: 'insensitive' } } },
         { user: { email: { contains: query.search, mode: 'insensitive' } } },
         { user: { firstName: { contains: query.search, mode: 'insensitive' } } },
         { user: { lastName: { contains: query.search, mode: 'insensitive' } } },
@@ -6243,6 +6245,8 @@ export class AdminService {
       ...(query.search && {
         OR: [
           { displayName: { contains: query.search, mode: 'insensitive' } },
+          { communityName: { contains: query.search, mode: 'insensitive' } },
+          { communityProfile: { name: { contains: query.search, mode: 'insensitive' } } },
           { user: { email: { contains: query.search, mode: 'insensitive' } } },
           { user: { firstName: { contains: query.search, mode: 'insensitive' } } },
           { user: { lastName: { contains: query.search, mode: 'insensitive' } } },
