@@ -15,6 +15,14 @@ import { AuditLogService } from '../audit-log/audit-log.service';
 import { MailService } from '../../common/mail/mail.service';
 import { getEventEndAt, parseTimeOfDay } from '../events/event-time.util';
 
+const SCANNER_ADMIN_ROLES = new Set(['SUPER_ADMIN', 'CITY_ADMIN', 'MODERATOR']);
+
+export interface ScannerCaller {
+  uid: string;
+  email?: string;
+  emailVerified?: boolean;
+}
+
 @Injectable()
 export class CheckInService {
   constructor(
@@ -23,6 +31,44 @@ export class CheckInService {
     private readonly auditLogService: AuditLogService,
     private readonly mailService: MailService,
   ) {}
+
+  private async assertScannerCallerAuthorized(
+    session: { staffEmail: string },
+    caller?: ScannerCaller,
+  ): Promise<void> {
+    if (!caller?.uid) {
+      throw new UnauthorizedException('Please sign in with your approved email account to use this scanner');
+    }
+
+    const callerEmail = caller.email?.trim().toLowerCase();
+    const allowedEmail = session.staffEmail?.trim().toLowerCase();
+    if (callerEmail && caller.emailVerified && callerEmail === allowedEmail) {
+      return;
+    }
+
+    const dbUser = await this.prisma.user.findUnique({
+      where: { firebaseUid: caller.uid },
+      select: {
+        isActive: true,
+        deletedAt: true,
+        role: { select: { name: true } },
+        adminRole: { select: { name: true } },
+      },
+    });
+
+    const isAdmin =
+      !!dbUser &&
+      dbUser.isActive &&
+      !dbUser.deletedAt &&
+      (SCANNER_ADMIN_ROLES.has(dbUser.role?.name) ||
+        (!!dbUser.adminRole && SCANNER_ADMIN_ROLES.has(dbUser.adminRole.name)));
+
+    if (!isAdmin) {
+      throw new ForbiddenException(
+        'This scanner link is assigned to a different email account. Sign in with the approved email or an admin account.',
+      );
+    }
+  }
 
   private buildCommunityScannerUrl(token: string): string {
     const appUrl = (this.configService.get<string>('frontendUrl') ?? '').replace(/\/+$/, '');
@@ -463,7 +509,7 @@ export class CheckInService {
 
   // ─── Public scanner endpoints ─────────────────────────────────────────────
 
-  async verifySession(token: string) {
+  async verifySession(token: string, caller?: ScannerCaller) {
     const session = await this.prisma.eventScannerSession.findUnique({
       where: { token },
       include: {
@@ -485,6 +531,7 @@ export class CheckInService {
     if (!session) throw new UnauthorizedException('Invalid scanner link');
     if (!session.isActive) throw new GoneException('This scanner link has been deactivated');
     if (session.expiresAt <= new Date()) throw new GoneException('This scanner link has expired');
+    await this.assertScannerCallerAuthorized(session, caller);
 
     return {
       sessionId: session.id,
@@ -494,15 +541,16 @@ export class CheckInService {
     };
   }
 
-  async scanTicket(dto: ScanTicketDto) {
+  async scanTicket(dto: ScanTicketDto, caller?: ScannerCaller) {
     const session = await this.prisma.eventScannerSession.findUnique({
       where: { token: dto.scannerToken },
-      select: { id: true, eventId: true, isActive: true, expiresAt: true },
+      select: { id: true, eventId: true, staffEmail: true, isActive: true, expiresAt: true },
     });
 
     if (!session) throw new UnauthorizedException('Invalid scanner token');
     if (!session.isActive) throw new GoneException('This scanner session has been deactivated');
     if (session.expiresAt <= new Date()) throw new GoneException('This scanner session has expired');
+    await this.assertScannerCallerAuthorized(session, caller);
 
     const attendee = await this.prisma.orderAttendee.findUnique({
       where: { ticketCode: dto.ticketCode },
@@ -626,12 +674,13 @@ export class CheckInService {
     };
   }
 
-  async getScannerLiveStats(token: string) {
+  async getScannerLiveStats(token: string, caller?: ScannerCaller) {
     const session = await this.prisma.eventScannerSession.findUnique({
       where: { token },
       select: {
         id: true,
         eventId: true,
+        staffEmail: true,
         isActive: true,
         expiresAt: true,
         event: { select: { kind: true } },
@@ -641,6 +690,7 @@ export class CheckInService {
     if (!session) throw new UnauthorizedException('Invalid scanner token');
     if (!session.isActive) throw new GoneException('This scanner session has been deactivated');
     if (session.expiresAt <= new Date()) throw new GoneException('This scanner session has expired');
+    await this.assertScannerCallerAuthorized(session, caller);
 
     const [checkedInThisGate, totalRemaining] = await Promise.all([
       this.prisma.orderAttendee.count({
@@ -680,6 +730,7 @@ export class CheckInService {
   async lookupForManualCheckIn(
     token: string,
     params: { bookingId?: string; ticketCode?: string },
+    caller?: ScannerCaller,
   ) {
     if (!params.bookingId && !params.ticketCode) {
       throw new BadRequestException('Provide either bookingId or ticketCode');
@@ -690,12 +741,13 @@ export class CheckInService {
 
     const session = await this.prisma.eventScannerSession.findUnique({
       where: { token },
-      select: { id: true, eventId: true, isActive: true, expiresAt: true },
+      select: { id: true, eventId: true, staffEmail: true, isActive: true, expiresAt: true },
     });
 
     if (!session) throw new UnauthorizedException('Invalid scanner token');
     if (!session.isActive) throw new GoneException('This scanner session has been deactivated');
     if (session.expiresAt <= new Date()) throw new GoneException('This scanner session has expired');
+    await this.assertScannerCallerAuthorized(session, caller);
 
     let orderId: string;
     let matchedAttendeeName: string | undefined;
@@ -763,15 +815,16 @@ export class CheckInService {
     };
   }
 
-  async manualCheckIn(dto: { attendeeId: string; scannerToken: string }) {
+  async manualCheckIn(dto: { attendeeId: string; scannerToken: string }, caller?: ScannerCaller) {
     const session = await this.prisma.eventScannerSession.findUnique({
       where: { token: dto.scannerToken },
-      select: { id: true, eventId: true, isActive: true, expiresAt: true },
+      select: { id: true, eventId: true, staffEmail: true, isActive: true, expiresAt: true },
     });
 
     if (!session) throw new UnauthorizedException('Invalid scanner token');
     if (!session.isActive) throw new GoneException('This scanner session has been deactivated');
     if (session.expiresAt <= new Date()) throw new GoneException('This scanner session has expired');
+    await this.assertScannerCallerAuthorized(session, caller);
 
     const attendee = await this.prisma.orderAttendee.findUnique({
       where: { id: dto.attendeeId },

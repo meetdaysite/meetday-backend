@@ -17,6 +17,7 @@ import { MailService } from '../../common/mail/mail.service';
 function makePrisma() {
   const prisma: any = {
     event: { findUnique: jest.fn() },
+    user: { findUnique: jest.fn() },
     eventScannerSession: {
       create: jest.fn(),
       findUnique: jest.fn(),
@@ -43,6 +44,7 @@ const mockMail = { sendScannerInvite: jest.fn().mockResolvedValue(undefined) };
 const hostUserId = 'host-uuid';
 const eventId = 'event-uuid';
 const sessionId = 'session-uuid';
+const staffCaller = { uid: 'staff-uid', email: 'staff@test.com', emailVerified: true };
 
 const ownedEvent = {
   title: 'Test Event',
@@ -167,18 +169,18 @@ describe('CheckInService', () => {
   describe('verifySession()', () => {
     it('returns session info for a valid active token', async () => {
       prisma.eventScannerSession.findUnique.mockResolvedValue(activeSession);
-      const result = await service.verifySession('valid-token-abc');
+      const result = await service.verifySession('valid-token-abc', staffCaller);
       expect(result).toMatchObject({ sessionId, staffName: 'Scanner Staff' });
     });
 
     it('throws UnauthorizedException for an unknown token', async () => {
       prisma.eventScannerSession.findUnique.mockResolvedValue(null);
-      await expect(service.verifySession('bad-token')).rejects.toThrow(UnauthorizedException);
+      await expect(service.verifySession('bad-token', staffCaller)).rejects.toThrow(UnauthorizedException);
     });
 
     it('throws GoneException when session is deactivated', async () => {
       prisma.eventScannerSession.findUnique.mockResolvedValue({ ...activeSession, isActive: false });
-      await expect(service.verifySession('valid-token-abc')).rejects.toThrow(GoneException);
+      await expect(service.verifySession('valid-token-abc', staffCaller)).rejects.toThrow(GoneException);
     });
 
     it('throws GoneException when session is expired', async () => {
@@ -186,7 +188,7 @@ describe('CheckInService', () => {
         ...activeSession,
         expiresAt: new Date(Date.now() - 1000),
       });
-      await expect(service.verifySession('valid-token-abc')).rejects.toThrow(GoneException);
+      await expect(service.verifySession('valid-token-abc', staffCaller)).rejects.toThrow(GoneException);
     });
   });
 
@@ -273,7 +275,7 @@ describe('CheckInService', () => {
     });
 
     it('successfully scans a valid ticket', async () => {
-      const result = await service.scanTicket(scanDto);
+      const result = await service.scanTicket(scanDto, staffCaller);
       expect(result.alreadyCheckedIn).toBe(false);
       expect(prisma.orderAttendee.update).toHaveBeenCalled();
     });
@@ -284,14 +286,14 @@ describe('CheckInService', () => {
         checkedInAt: new Date(),
         scannedBySession: { label: 'Gate A', staffName: 'Scanner' },
       });
-      const result = await service.scanTicket(scanDto);
+      const result = await service.scanTicket(scanDto, staffCaller);
       expect(result.alreadyCheckedIn).toBe(true);
       expect(prisma.orderAttendee.update).not.toHaveBeenCalled();
     });
 
     it('throws UnauthorizedException for an invalid scanner token', async () => {
       prisma.eventScannerSession.findUnique.mockResolvedValue(null);
-      await expect(service.scanTicket(scanDto)).rejects.toThrow(UnauthorizedException);
+      await expect(service.scanTicket(scanDto, staffCaller)).rejects.toThrow(UnauthorizedException);
     });
 
     it('throws GoneException when session is expired', async () => {
@@ -299,12 +301,12 @@ describe('CheckInService', () => {
         ...activeSession,
         expiresAt: new Date(Date.now() - 1000),
       });
-      await expect(service.scanTicket(scanDto)).rejects.toThrow(GoneException);
+      await expect(service.scanTicket(scanDto, staffCaller)).rejects.toThrow(GoneException);
     });
 
     it('throws NotFoundException when ticket code does not exist', async () => {
       prisma.orderAttendee.findUnique.mockResolvedValue(null);
-      await expect(service.scanTicket(scanDto)).rejects.toThrow(NotFoundException);
+      await expect(service.scanTicket(scanDto, staffCaller)).rejects.toThrow(NotFoundException);
     });
 
     it('throws BadRequestException when ticket belongs to a different event', async () => {
@@ -315,7 +317,7 @@ describe('CheckInService', () => {
           order: { ...attendeeRecord.orderItem.order, eventId: 'other-event' },
         },
       });
-      await expect(service.scanTicket(scanDto)).rejects.toThrow(BadRequestException);
+      await expect(service.scanTicket(scanDto, staffCaller)).rejects.toThrow(BadRequestException);
     });
 
     it('throws BadRequestException when the order is not confirmed', async () => {
@@ -326,7 +328,7 @@ describe('CheckInService', () => {
           order: { ...attendeeRecord.orderItem.order, status: 'PENDING_PAYMENT' },
         },
       });
-      await expect(service.scanTicket(scanDto)).rejects.toThrow(BadRequestException);
+      await expect(service.scanTicket(scanDto, staffCaller)).rejects.toThrow(BadRequestException);
     });
   });
 
@@ -338,12 +340,12 @@ describe('CheckInService', () => {
     });
 
     it('throws BadRequestException when neither bookingId nor ticketCode is provided', async () => {
-      await expect(service.lookupForManualCheckIn('valid-token-abc', {})).rejects.toThrow(BadRequestException);
+      await expect(service.lookupForManualCheckIn('valid-token-abc', {}, staffCaller)).rejects.toThrow(BadRequestException);
     });
 
     it('throws BadRequestException when both bookingId and ticketCode are provided', async () => {
       await expect(
-        service.lookupForManualCheckIn('valid-token-abc', { bookingId: 'X', ticketCode: 'Y' }),
+        service.lookupForManualCheckIn('valid-token-abc', { bookingId: 'X', ticketCode: 'Y' }, staffCaller),
       ).rejects.toThrow(BadRequestException);
     });
 
@@ -356,7 +358,7 @@ describe('CheckInService', () => {
         items: [{ id: 'oi-1', ticket: { name: 'General' }, attendees: [{ checkedInAt: null }] }],
       });
 
-      const result = await service.lookupForManualCheckIn('valid-token-abc', { ticketCode: 'MDAY-TICKET-001' });
+      const result = await service.lookupForManualCheckIn('valid-token-abc', { ticketCode: 'MDAY-TICKET-001' }, staffCaller);
       expect(result.bookingCode).toBe('MDAY-AA-BB');
       expect(result.items).toHaveLength(1);
     });
@@ -370,28 +372,28 @@ describe('CheckInService', () => {
         items: [{ id: 'oi-1', ticket: { name: 'General' }, attendees: [{ checkedInAt: null }] }],
       });
 
-      const result = await service.lookupForManualCheckIn('valid-token-abc', { bookingId: 'MDAY-AA-BB' });
+      const result = await service.lookupForManualCheckIn('valid-token-abc', { bookingId: 'MDAY-AA-BB' }, staffCaller);
       expect(result.bookingCode).toBe('MDAY-AA-BB');
     });
 
     it('throws NotFoundException when ticketCode does not exist', async () => {
       prisma.orderAttendee.findUnique.mockResolvedValue(null);
-      await expect(service.lookupForManualCheckIn('valid-token-abc', { ticketCode: 'INVALID' })).rejects.toThrow(NotFoundException);
+      await expect(service.lookupForManualCheckIn('valid-token-abc', { ticketCode: 'INVALID' }, staffCaller)).rejects.toThrow(NotFoundException);
     });
 
     it('throws NotFoundException when bookingId is not found for this event', async () => {
       prisma.order.findFirst.mockResolvedValue(null);
-      await expect(service.lookupForManualCheckIn('valid-token-abc', { bookingId: 'INVALID' })).rejects.toThrow(NotFoundException);
+      await expect(service.lookupForManualCheckIn('valid-token-abc', { bookingId: 'INVALID' }, staffCaller)).rejects.toThrow(NotFoundException);
     });
 
     it('throws UnauthorizedException for an invalid scanner token', async () => {
       prisma.eventScannerSession.findUnique.mockResolvedValue(null);
-      await expect(service.lookupForManualCheckIn('bad-token', { bookingId: 'X' })).rejects.toThrow(UnauthorizedException);
+      await expect(service.lookupForManualCheckIn('bad-token', { bookingId: 'X' }, staffCaller)).rejects.toThrow(UnauthorizedException);
     });
 
     it('throws GoneException when session is deactivated', async () => {
       prisma.eventScannerSession.findUnique.mockResolvedValue({ ...activeSession, isActive: false });
-      await expect(service.lookupForManualCheckIn('valid-token-abc', { bookingId: 'X' })).rejects.toThrow(GoneException);
+      await expect(service.lookupForManualCheckIn('valid-token-abc', { bookingId: 'X' }, staffCaller)).rejects.toThrow(GoneException);
     });
   });
 
@@ -460,7 +462,7 @@ describe('CheckInService', () => {
   // ── getScannerLiveStats ───────────────────────────────────────────────────
 
   describe('getScannerLiveStats()', () => {
-    const activeSessionStub = { id: sessionId, eventId, isActive: true, expiresAt: new Date(Date.now() + 3600_000) };
+    const activeSessionStub = { id: sessionId, eventId, staffEmail: 'staff@test.com', isActive: true, expiresAt: new Date(Date.now() + 3600_000) };
 
     beforeEach(() => {
       prisma.eventScannerSession.findUnique.mockResolvedValue(activeSessionStub);
@@ -470,23 +472,54 @@ describe('CheckInService', () => {
     });
 
     it('returns checkedInThisGate and totalRemaining', async () => {
-      const result = await service.getScannerLiveStats('valid-token');
+      const result = await service.getScannerLiveStats('valid-token', staffCaller);
       expect(result).toEqual({ checkedInThisGate: 7, totalRemaining: 93 });
     });
 
     it('throws UnauthorizedException for an unknown token', async () => {
       prisma.eventScannerSession.findUnique.mockResolvedValue(null);
-      await expect(service.getScannerLiveStats('bad-token')).rejects.toThrow(UnauthorizedException);
+      await expect(service.getScannerLiveStats('bad-token', staffCaller)).rejects.toThrow(UnauthorizedException);
     });
 
     it('throws GoneException when session is deactivated', async () => {
       prisma.eventScannerSession.findUnique.mockResolvedValue({ ...activeSessionStub, isActive: false });
-      await expect(service.getScannerLiveStats('valid-token')).rejects.toThrow(GoneException);
+      await expect(service.getScannerLiveStats('valid-token', staffCaller)).rejects.toThrow(GoneException);
     });
 
     it('throws GoneException when session is expired', async () => {
       prisma.eventScannerSession.findUnique.mockResolvedValue({ ...activeSessionStub, expiresAt: new Date(Date.now() - 1000) });
-      await expect(service.getScannerLiveStats('valid-token')).rejects.toThrow(GoneException);
+      await expect(service.getScannerLiveStats('valid-token', staffCaller)).rejects.toThrow(GoneException);
+    });
+
+    it('throws UnauthorizedException when caller is not signed in', async () => {
+      await expect(service.getScannerLiveStats('valid-token', undefined)).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('throws ForbiddenException when signed-in email does not match and caller is not admin', async () => {
+      prisma.user.findUnique.mockResolvedValue({
+        isActive: true,
+        deletedAt: null,
+        role: { name: 'ATTENDEE' },
+        adminRole: null,
+      });
+      await expect(
+        service.getScannerLiveStats('valid-token', { uid: 'other-uid', email: 'other@test.com', emailVerified: true }),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('allows admin account with different email (primary or secondary adminRole)', async () => {
+      prisma.user.findUnique.mockResolvedValue({
+        isActive: true,
+        deletedAt: null,
+        role: { name: 'HOST' },
+        adminRole: { name: 'SUPER_ADMIN' },
+      });
+      const result = await service.getScannerLiveStats('valid-token', {
+        uid: 'admin-uid',
+        email: 'admin@meetday.ai',
+        emailVerified: true,
+      });
+      expect(result).toEqual({ checkedInThisGate: 7, totalRemaining: 93 });
     });
   });
 
@@ -507,7 +540,7 @@ describe('CheckInService', () => {
 
     beforeEach(() => {
       prisma.eventScannerSession.findUnique.mockResolvedValue({
-        id: sessionId, eventId, isActive: true, expiresAt: new Date(Date.now() + 3600_000),
+        id: sessionId, eventId, staffEmail: 'staff@test.com', isActive: true, expiresAt: new Date(Date.now() + 3600_000),
       });
       prisma.orderAttendee.findUnique.mockResolvedValue(attendeeRecord);
       prisma.orderAttendee.update.mockResolvedValue({
@@ -518,31 +551,31 @@ describe('CheckInService', () => {
     });
 
     it('checks in the attendee and returns alreadyCheckedIn false', async () => {
-      const result = await service.manualCheckIn(dto);
+      const result = await service.manualCheckIn(dto, staffCaller);
       expect(result.alreadyCheckedIn).toBe(false);
       expect(prisma.orderAttendee.update).toHaveBeenCalled();
     });
 
     it('returns alreadyCheckedIn true for a duplicate check-in', async () => {
       prisma.orderAttendee.findUnique.mockResolvedValue({ ...attendeeRecord, checkedInAt: new Date() });
-      const result = await service.manualCheckIn(dto);
+      const result = await service.manualCheckIn(dto, staffCaller);
       expect(result.alreadyCheckedIn).toBe(true);
       expect(prisma.orderAttendee.update).not.toHaveBeenCalled();
     });
 
     it('throws UnauthorizedException for an invalid scanner token', async () => {
       prisma.eventScannerSession.findUnique.mockResolvedValue(null);
-      await expect(service.manualCheckIn(dto)).rejects.toThrow(UnauthorizedException);
+      await expect(service.manualCheckIn(dto, staffCaller)).rejects.toThrow(UnauthorizedException);
     });
 
     it('throws GoneException when session is deactivated', async () => {
       prisma.eventScannerSession.findUnique.mockResolvedValue({ id: sessionId, eventId, isActive: false, expiresAt: new Date(Date.now() + 3600_000) });
-      await expect(service.manualCheckIn(dto)).rejects.toThrow(GoneException);
+      await expect(service.manualCheckIn(dto, staffCaller)).rejects.toThrow(GoneException);
     });
 
     it('throws NotFoundException when attendee does not exist', async () => {
       prisma.orderAttendee.findUnique.mockResolvedValue(null);
-      await expect(service.manualCheckIn(dto)).rejects.toThrow(NotFoundException);
+      await expect(service.manualCheckIn(dto, staffCaller)).rejects.toThrow(NotFoundException);
     });
 
     it('throws BadRequestException when attendee belongs to a different event', async () => {
@@ -550,7 +583,7 @@ describe('CheckInService', () => {
         ...attendeeRecord,
         orderItem: { ...attendeeRecord.orderItem, order: { ...attendeeRecord.orderItem.order, eventId: 'other-event' } },
       });
-      await expect(service.manualCheckIn(dto)).rejects.toThrow(BadRequestException);
+      await expect(service.manualCheckIn(dto, staffCaller)).rejects.toThrow(BadRequestException);
     });
 
     it('throws BadRequestException when the event is cancelled', async () => {
@@ -558,7 +591,7 @@ describe('CheckInService', () => {
         ...attendeeRecord,
         orderItem: { ...attendeeRecord.orderItem, order: { ...attendeeRecord.orderItem.order, event: { status: 'CANCELLED' } } },
       });
-      await expect(service.manualCheckIn(dto)).rejects.toThrow(BadRequestException);
+      await expect(service.manualCheckIn(dto, staffCaller)).rejects.toThrow(BadRequestException);
     });
 
     it('throws BadRequestException when the order is not confirmed', async () => {
@@ -566,7 +599,7 @@ describe('CheckInService', () => {
         ...attendeeRecord,
         orderItem: { ...attendeeRecord.orderItem, order: { ...attendeeRecord.orderItem.order, status: 'PENDING_PAYMENT' } },
       });
-      await expect(service.manualCheckIn(dto)).rejects.toThrow(BadRequestException);
+      await expect(service.manualCheckIn(dto, staffCaller)).rejects.toThrow(BadRequestException);
     });
   });
 
@@ -611,7 +644,7 @@ describe('CheckInService', () => {
       prisma.orderAttendee.update.mockResolvedValue({ ...ticketedAttendee, checkedInAt: new Date() });
       prisma.orderAttendee.findMany.mockResolvedValue([{ id: 'att-1', checkedInAt: new Date() }]);
 
-      const ticketedRes = await service.scanTicket(scanDto);
+      const ticketedRes = await service.scanTicket(scanDto, staffCaller);
       expect(ticketedRes).toMatchObject({
         alreadyCheckedIn: false,
         attendeeName: 'Aarav Mehta',
@@ -632,7 +665,7 @@ describe('CheckInService', () => {
         },
       };
       prisma.orderAttendee.findUnique.mockResolvedValue(hostAttendee);
-      const hostRes = await service.scanTicket(scanDto);
+      const hostRes = await service.scanTicket(scanDto, staffCaller);
       expect(hostRes).not.toHaveProperty('attendeeName');
       expect(hostRes).not.toHaveProperty('communityName');
       expect(hostRes.order.ticketType).toBe('VIP Pass');
@@ -654,7 +687,7 @@ describe('CheckInService', () => {
       });
 
       await expect(
-        service.scanTicket({ scannerToken: 'valid-token-abc', ticketCode: 'QR-CANCELLED' }),
+        service.scanTicket({ scannerToken: 'valid-token-abc', ticketCode: 'QR-CANCELLED' }, staffCaller),
       ).rejects.toThrow('This ticket has been cancelled');
     });
   });

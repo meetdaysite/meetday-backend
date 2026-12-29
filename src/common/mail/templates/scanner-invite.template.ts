@@ -16,7 +16,7 @@ export function scannerInviteTemplate(
       <p>Hi ${staffName},</p>
       <p>
         You have been added as a ticket checker for the event <strong>${eventTitle}</strong>.
-        Use the button below to open your scanner — no login required.
+        Open the button below and <strong>sign in with the email address this invite was sent to</strong> to access your scanner.
       </p>
       <br/>
       <div style="text-align: center; margin: 32px 0;">

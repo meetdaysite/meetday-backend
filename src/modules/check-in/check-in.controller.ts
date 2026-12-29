@@ -1,7 +1,9 @@
-import { Body, Controller, Get, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Post, Query, Req } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
+  ApiBearerAuth,
   ApiBody,
+  ApiForbiddenResponse,
   ApiGoneResponse,
   ApiNotFoundResponse,
   ApiOkResponse,
@@ -10,18 +12,21 @@ import {
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
-import { Public } from '../../common/decorators/public.decorator';
-import { CheckInService } from './check-in.service';
+import { CheckInService, type ScannerCaller } from './check-in.service';
 import { ScanTicketDto } from './dto/scan-ticket.dto';
 import { ManualCheckInDto } from './dto/manual-check-in.dto';
 
+function toScannerCaller(req: { user?: ScannerCaller }): ScannerCaller | undefined {
+  return req?.user;
+}
+
 @ApiTags('Check-In')
+@ApiBearerAuth('firebase-token')
 @Controller('check-in')
 export class CheckInController {
   constructor(private readonly checkInService: CheckInService) {}
 
   @Get('verify-session')
-  @Public()
   @ApiOperation({
     summary: 'Validate scanner token and get event info',
     description:
@@ -55,13 +60,13 @@ export class CheckInController {
     },
   })
   @ApiUnauthorizedResponse({ description: 'Invalid scanner link — no session matches the token.' })
+  @ApiForbiddenResponse({ description: 'Signed-in email does not match the assigned scanner email and is not an admin.' })
   @ApiGoneResponse({ description: 'Scanner link has been deactivated by the host, or has expired.' })
-  verifySession(@Query('token') token: string) {
-    return this.checkInService.verifySession(token);
+  verifySession(@Query('token') token: string, @Req() req: { user?: ScannerCaller }) {
+    return this.checkInService.verifySession(token, toScannerCaller(req));
   }
 
   @Get('live-stats')
-  @Public()
   @ApiOperation({
     summary: 'Get live check-in summary for the scanner page',
     description:
@@ -84,13 +89,13 @@ export class CheckInController {
     },
   })
   @ApiUnauthorizedResponse({ description: 'Invalid scanner token.' })
+  @ApiForbiddenResponse({ description: 'Signed-in email does not match the assigned scanner email and is not an admin.' })
   @ApiGoneResponse({ description: 'Scanner session has been deactivated or has expired.' })
-  getScannerLiveStats(@Query('token') token: string) {
-    return this.checkInService.getScannerLiveStats(token);
+  getScannerLiveStats(@Query('token') token: string, @Req() req: { user?: ScannerCaller }) {
+    return this.checkInService.getScannerLiveStats(token, toScannerCaller(req));
   }
 
   @Get('lookup')
-  @Public()
   @ApiOperation({
     summary: 'Look up a booking for manual check-in',
     description:
@@ -124,14 +129,14 @@ export class CheckInController {
   @ApiNotFoundResponse({ description: 'No matching ticket, or booking not found for this event.' })
   lookupForManualCheckIn(
     @Query('token') token: string,
+    @Req() req: { user?: ScannerCaller },
     @Query('bookingId') bookingId?: string,
     @Query('ticketCode') ticketCode?: string,
   ) {
-    return this.checkInService.lookupForManualCheckIn(token, { bookingId, ticketCode });
+    return this.checkInService.lookupForManualCheckIn(token, { bookingId, ticketCode }, toScannerCaller(req));
   }
 
   @Post('scan')
-  @Public()
   @ApiOperation({
     summary: 'Scan a ticket QR code and check the attendee in',
     description:
@@ -206,14 +211,14 @@ export class CheckInController {
   })
   @ApiBadRequestResponse({ description: 'Ticket belongs to a different event, the event is cancelled, or the order is not confirmed.' })
   @ApiUnauthorizedResponse({ description: 'Invalid scanner token.' })
+  @ApiForbiddenResponse({ description: 'Signed-in email does not match the assigned scanner email and is not an admin.' })
   @ApiGoneResponse({ description: 'Scanner session has been deactivated or has expired.' })
   @ApiNotFoundResponse({ description: 'No ticket matches the provided ticketCode.' })
-  scanTicket(@Body() dto: ScanTicketDto) {
-    return this.checkInService.scanTicket(dto);
+  scanTicket(@Body() dto: ScanTicketDto, @Req() req: { user?: ScannerCaller }) {
+    return this.checkInService.scanTicket(dto, toScannerCaller(req));
   }
 
   @Post('manual-check-in')
-  @Public()
   @ApiOperation({
     summary: 'Manually check in an attendee by ID',
     description:
@@ -267,9 +272,10 @@ export class CheckInController {
   })
   @ApiBadRequestResponse({ description: 'Attendee belongs to a different event, the event is cancelled, or the order is not confirmed.' })
   @ApiUnauthorizedResponse({ description: 'Invalid scanner token.' })
+  @ApiForbiddenResponse({ description: 'Signed-in email does not match the assigned scanner email and is not an admin.' })
   @ApiGoneResponse({ description: 'Scanner session has been deactivated or has expired.' })
   @ApiNotFoundResponse({ description: 'No attendee matches the provided attendeeId.' })
-  manualCheckIn(@Body() dto: ManualCheckInDto) {
-    return this.checkInService.manualCheckIn(dto);
+  manualCheckIn(@Body() dto: ManualCheckInDto, @Req() req: { user?: ScannerCaller }) {
+    return this.checkInService.manualCheckIn(dto, toScannerCaller(req));
   }
 }

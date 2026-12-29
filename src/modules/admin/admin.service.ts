@@ -6319,15 +6319,14 @@ export class AdminService {
 
     // Guards against an empty/all-blank object wiping the host's existing social links.
     const hasSocialLinksUpdate = dto.socialLinks && Object.values(dto.socialLinks).some(Boolean);
-    if (hasSocialLinksUpdate || dto.operatingCities?.length) {
-      await this.prisma.hostProfile.update({
-        where: { id: hostProfile.id },
-        data: {
-          ...(hasSocialLinksUpdate && { socialLinks: JSON.parse(JSON.stringify(dto.socialLinks)) }),
-          ...(dto.operatingCities?.length && { operatingCities: dto.operatingCities }),
-        },
-      });
-    }
+    await this.prisma.hostProfile.update({
+      where: { id: hostProfile.id },
+      data: {
+        communityName: dto.name,
+        ...(hasSocialLinksUpdate && { socialLinks: JSON.parse(JSON.stringify(dto.socialLinks)) }),
+        ...(dto.operatingCities?.length && { operatingCities: dto.operatingCities }),
+      },
+    });
 
     this.auditLogService.log({
       actorId: adminId,
@@ -6398,6 +6397,13 @@ export class AdminService {
       },
     });
 
+    if (dto.name !== undefined) {
+      await this.prisma.hostProfile.update({
+        where: { id: existing.hostProfileId },
+        data: { communityName: dto.name },
+      });
+    }
+
     // Guards against an empty/all-blank object wiping the host's existing social links.
     const hasSocialLinksUpdate = dto.socialLinks && Object.values(dto.socialLinks).some(Boolean);
     if (hasSocialLinksUpdate || dto.operatingCities?.length) {
@@ -6459,10 +6465,16 @@ export class AdminService {
     if (profile.approvalStatus !== 'PENDING')
       throw new BadRequestException('Only profiles in PENDING status can be approved');
 
-    await this.prisma.hostCommunityProfile.update({
-      where: { id },
-      data: { approvalStatus: 'APPROVED', reviewedBy: adminId, reviewedAt: new Date() },
-    });
+    await this.prisma.$transaction([
+      this.prisma.hostCommunityProfile.update({
+        where: { id },
+        data: { approvalStatus: 'APPROVED', reviewedBy: adminId, reviewedAt: new Date() },
+      }),
+      this.prisma.hostProfile.update({
+        where: { id: profile.hostProfileId },
+        data: { communityName: profile.name },
+      }),
+    ]);
 
     this.auditLogService.log({
       actorId: adminId,
@@ -6575,6 +6587,14 @@ export class AdminService {
           reviewedAt: new Date(),
         },
       }),
+      ...(fieldChanges.name !== undefined
+        ? [
+          this.prisma.hostProfile.update({
+            where: { id: profile.hostProfileId },
+            data: { communityName: fieldChanges.name },
+          }),
+        ]
+        : []),
       ...(Array.isArray(categoryIds)
         ? [
           this.prisma.hostCommunityProfileCategory.deleteMany({ where: { hostCommunityProfileId: id } }),
