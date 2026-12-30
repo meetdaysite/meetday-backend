@@ -250,6 +250,8 @@ export class TicketPdfService {
         user: { select: { email: true } },
         communityEligibility: {
           select: {
+            partnerName: true,
+            isPartner: true,
             hostProfile: {
               select: { communityName: true, displayName: true },
             },
@@ -336,10 +338,13 @@ export class TicketPdfService {
           }
         : { monthLabel: 'EVENT', dayLabel: '--', weekdayLabel: '', yearLabel: '' };
 
-    const communityName =
-      order.communityEligibility?.hostProfile?.communityName?.trim() ||
-      order.communityEligibility?.hostProfile?.displayName?.trim() ||
-      null;
+    const communityName = order.communityEligibility
+      ? order.communityEligibility.isPartner || !order.communityEligibility.hostProfile
+        ? order.communityEligibility.partnerName?.trim() || 'Partner'
+        : order.communityEligibility.hostProfile.communityName?.trim() ||
+          order.communityEligibility.hostProfile.displayName?.trim() ||
+          null
+      : null;
 
     return {
       bookingId: order.bookingId,
@@ -377,6 +382,8 @@ export class TicketPdfService {
         coupon: { select: { code: true } },
         communityEligibility: {
           select: {
+            partnerName: true,
+            isPartner: true,
             hostProfile: { select: { communityName: true, displayName: true } },
           },
         },
@@ -438,10 +445,13 @@ export class TicketPdfService {
       attendees[0]?.fullName ||
       [order.user.firstName, order.user.lastName].filter(Boolean).join(' ').trim() ||
       'Meetday Guest';
-    const communityName =
-      order.communityEligibility?.hostProfile.communityName ??
-      order.communityEligibility?.hostProfile.displayName ??
-      null;
+    const communityName = order.communityEligibility
+      ? order.communityEligibility.isPartner || !order.communityEligibility.hostProfile
+        ? order.communityEligibility.partnerName?.trim() || 'Partner'
+        : order.communityEligibility.hostProfile.communityName ??
+          order.communityEligibility.hostProfile.displayName ??
+          null
+      : null;
 
     return {
       orderId: order.id,
@@ -533,7 +543,7 @@ export class TicketPdfService {
     });
 
     const organizerEmail = order?.communityEligibility?.hostProfile?.user?.email?.trim();
-    if (!order || !order.communityEligibility || !organizerEmail) {
+    if (!order || !order.communityEligibility || !order.communityEligibility.hostProfile || !organizerEmail) {
       return null;
     }
 

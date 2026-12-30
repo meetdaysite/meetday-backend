@@ -205,7 +205,9 @@ export class OrdersService {
       | {
           id: string;
           eventId: string;
-          hostProfileId: string;
+          hostProfileId: string | null;
+          isPartner?: boolean;
+          isComplimentary?: boolean;
           communityCode: string;
           maxTickets: number | null;
           soldCount: number;
@@ -384,12 +386,17 @@ export class OrdersService {
 
     let coupon: any = null;
     let discountAmount = 0;
-    if (dto.couponCode?.trim()) {
+    const isComplimentaryPartner =
+      isTicketedOnly &&
+      Boolean(communityEligibility?.isComplimentary && !communityEligibility?.hostProfileId);
+    if (isComplimentaryPartner) {
+      discountAmount = subtotal;
+    } else if (dto.couponCode?.trim()) {
       const validated = await this.validateCouponForOrder({
         userId,
         eventId: dto.eventId,
         isTicketedOnly,
-        communityHostProfileId: communityEligibility?.hostProfileId,
+        communityHostProfileId: communityEligibility?.hostProfileId ?? undefined,
         couponCode: dto.couponCode,
         subtotal,
         now,

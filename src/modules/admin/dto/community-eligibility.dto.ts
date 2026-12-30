@@ -100,6 +100,48 @@ export class UpdateEventEligibilityDto {
   tierCaps?: CommunityTierCapInputDto[];
 }
 
+export class CreatePartnerPassDto {
+  @ApiProperty({ example: 'Razorpay', description: 'Display name of the partner receiving free passes' })
+  @IsString()
+  @MinLength(2)
+  @MaxLength(100)
+  partnerName: string;
+
+  @ApiPropertyOptional({
+    example: 'RAZORPAY26',
+    description: 'Optional custom partner access code (3-32 chars, A-Z, 0-9, -, _). Auto-generated if omitted.',
+  })
+  @IsOptional()
+  @IsString()
+  @MinLength(3)
+  @MaxLength(32)
+  @Matches(/^[A-Za-z0-9_-]+$/, {
+    message: 'Partner code must contain only letters, numbers, hyphens, or underscores',
+  })
+  communityCode?: string;
+
+  @ApiProperty({
+    type: [CommunityTierCapInputDto],
+    description: 'Per-ticket-category free pass quota (0 to exclude a category)',
+  })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ValidateNested({ each: true })
+  @Type(() => CommunityTierCapInputDto)
+  tierCaps: CommunityTierCapInputDto[];
+
+  @ApiPropertyOptional({
+    example: 10,
+    nullable: true,
+    description: 'Optional overall cap across categories (defaults to sum of positive tierCaps)',
+  })
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsInt()
+  @Min(1)
+  maxTickets?: number | null;
+}
+
 export class SetCouponCommunitiesDto {
   @ApiProperty({ type: [String], description: 'HostProfile IDs linked to this coupon (replaces existing links)' })
   @IsArray()

@@ -2038,19 +2038,22 @@ model Order {
 // ─── Community Ticketing Eligibility ──────────────────────────────────────────
 
 model CommunityEventEligibility {
-  id            String  @id @default(uuid())
-  eventId       String
-  hostProfileId String
-  communityCode String
-  maxTickets    Int?
-  soldCount     Int     @default(0)
-  isActive      Boolean @default(true)
+  id              String  @id @default(uuid())
+  eventId         String
+  hostProfileId   String? // null for standalone partner pass allocations (no community)
+  partnerName     String? // set when isPartner = true (e.g. "Razorpay", "Sponsor XYZ")
+  isPartner       Boolean @default(false)
+  isComplimentary Boolean @default(false) // true = 100% discount auto-applied (₹0 total)
+  communityCode   String
+  maxTickets      Int?
+  soldCount       Int     @default(0)
+  isActive        Boolean @default(true)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   event       Event                    @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  hostProfile HostProfile              @relation(fields: [hostProfileId], references: [id], onDelete: Cascade)
+  hostProfile HostProfile?             @relation(fields: [hostProfileId], references: [id], onDelete: Cascade)
   orders      Order[]
   ticketCaps  CommunityEventTicketCap[]
 

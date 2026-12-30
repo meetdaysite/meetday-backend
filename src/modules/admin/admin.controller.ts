@@ -61,6 +61,7 @@ import { ListEventsQueryDto } from './dto/list-events-query.dto';
 import { CreateAdminEventDto, UpdateAdminEventDto } from './dto/create-admin-event.dto';
 import {
   AddEventEligibilityDto,
+  CreatePartnerPassDto,
   SetCouponCommunitiesDto,
   UpdateEventEligibilityDto,
 } from './dto/community-eligibility.dto';
@@ -1324,6 +1325,18 @@ export class AdminController {
     @Body() dto: AddEventEligibilityDto,
   ) {
     return this.adminService.addEventEligibility(id, dto);
+  }
+
+  @Post('events/:id/partner-passes')
+  @Roles('SUPER_ADMIN', 'CITY_ADMIN')
+  @ApiOperation({
+    summary: 'Create a standalone complimentary partner pass code for a Ticketed Event',
+  })
+  addPartnerPassEligibility(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: CreatePartnerPassDto,
+  ) {
+    return this.adminService.addPartnerPassEligibility(id, dto);
   }
 
   @Patch('events/:id/eligibility/:eligibilityId')

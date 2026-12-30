@@ -1552,6 +1552,10 @@ export class EventsService {
         communityEligibilities: {
           select: {
             id: true,
+            hostProfileId: true,
+            partnerName: true,
+            isPartner: true,
+            isComplimentary: true,
             communityCode: true,
             isActive: true,
             hostProfile: {
@@ -1600,8 +1604,12 @@ export class EventsService {
       accessToken,
       expiresAt: new Date(exp * 1000).toISOString(),
       expiresInSeconds: ttlSeconds,
+      isPartner: matched.isPartner || !matched.hostProfileId,
+      isComplimentary: matched.isComplimentary && (matched.isPartner || !matched.hostProfileId),
       communityName:
-        matched.hostProfile.communityName || matched.hostProfile.displayName || 'Community Partner',
+        matched.isPartner || !matched.hostProfile
+          ? matched.partnerName || 'Partner'
+          : matched.hostProfile.communityName || matched.hostProfile.displayName || 'Community Partner',
     };
   }
 
@@ -1646,6 +1654,9 @@ export class EventsService {
         id: true,
         eventId: true,
         hostProfileId: true,
+        partnerName: true,
+        isPartner: true,
+        isComplimentary: true,
         communityCode: true,
         isActive: true,
         maxTickets: true,
@@ -1677,33 +1688,36 @@ export class EventsService {
     );
 
     const now = new Date();
-    const rawCoupons = this.prisma.coupon?.findMany
-      ? await this.prisma.coupon.findMany({
-          where: {
-            eventId: event.id,
-            target: 'ATTENDEE',
-            isActive: true,
-            communityEligibilities: {
-              some: { hostProfileId: eligibility.hostProfileId },
+    const isPartnerRow = eligibility.isPartner || !eligibility.hostProfileId;
+    const isComplimentaryRow = isPartnerRow && eligibility.isComplimentary;
+    const rawCoupons =
+      !isComplimentaryRow && eligibility.hostProfileId && this.prisma.coupon?.findMany
+        ? await this.prisma.coupon.findMany({
+            where: {
+              eventId: event.id,
+              target: 'ATTENDEE',
+              isActive: true,
+              communityEligibilities: {
+                some: { hostProfileId: eligibility.hostProfileId },
+              },
+              AND: [
+                { OR: [{ validFrom: null }, { validFrom: { lte: now } }] },
+                { OR: [{ validUntil: null }, { validUntil: { gte: now } }] },
+              ],
             },
-            AND: [
-              { OR: [{ validFrom: null }, { validFrom: { lte: now } }] },
-              { OR: [{ validUntil: null }, { validUntil: { gte: now } }] },
-            ],
-          },
-          orderBy: [{ minOrderValue: 'asc' }, { discountValue: 'desc' }],
-          select: {
-            code: true,
-            description: true,
-            discountType: true,
-            discountValue: true,
-            minOrderValue: true,
-            maxDiscountAmount: true,
-            maxUsages: true,
-            usageCount: true,
-          },
-        })
-      : [];
+            orderBy: [{ minOrderValue: 'asc' }, { discountValue: 'desc' }],
+            select: {
+              code: true,
+              description: true,
+              discountType: true,
+              discountValue: true,
+              minOrderValue: true,
+              maxDiscountAmount: true,
+              maxUsages: true,
+              usageCount: true,
+            },
+          })
+        : [];
 
     const availableCoupons = rawCoupons
       .filter((c) => c.maxUsages === null || c.usageCount < c.maxUsages)
@@ -1719,10 +1733,14 @@ export class EventsService {
     return {
       eventId: event.id,
       slug: event.slug,
+      isPartner: isPartnerRow,
+      isComplimentary: isComplimentaryRow,
       communityName:
-        eligibility.hostProfile.communityName ||
-        eligibility.hostProfile.displayName ||
-        'Community Partner',
+        isPartnerRow || !eligibility.hostProfile
+          ? eligibility.partnerName || 'Partner'
+          : eligibility.hostProfile.communityName ||
+            eligibility.hostProfile.displayName ||
+            'Community Partner',
       remainingCap,
       maxQuantityPerOrder: this.getMaxQuantityPerOrder(),
       expiresAt: new Date(payload.exp * 1000).toISOString(),
@@ -1780,6 +1798,9 @@ export class EventsService {
         id: true,
         eventId: true,
         hostProfileId: true,
+        partnerName: true,
+        isPartner: true,
+        isComplimentary: true,
         communityCode: true,
         maxTickets: true,
         soldCount: true,
@@ -1803,18 +1824,23 @@ export class EventsService {
     this.assertActiveEligibilityAndCode(eligibility, eventId, payload.codeHash);
 
     const activeEligibility = eligibility!;
+    const isPartnerRow = activeEligibility.isPartner || !activeEligibility.hostProfileId;
     return {
       id: activeEligibility.id,
       eventId: activeEligibility.eventId,
       hostProfileId: activeEligibility.hostProfileId,
+      isPartner: isPartnerRow,
+      isComplimentary: isPartnerRow && activeEligibility.isComplimentary,
       communityCode: activeEligibility.communityCode,
       maxTickets: activeEligibility.maxTickets,
       soldCount: activeEligibility.soldCount,
       ticketCaps: activeEligibility.ticketCaps ?? [],
       communityName:
-        activeEligibility.hostProfile.communityName ||
-        activeEligibility.hostProfile.displayName ||
-        'Community Partner',
+        isPartnerRow || !activeEligibility.hostProfile
+          ? activeEligibility.partnerName || 'Partner'
+          : activeEligibility.hostProfile.communityName ||
+            activeEligibility.hostProfile.displayName ||
+            'Community Partner',
       maxQuantityPerOrder: this.getMaxQuantityPerOrder(),
     };
   }

@@ -33,6 +33,7 @@ import { ListEventsQueryDto } from './dto/list-events-query.dto';
 import { CreateAdminEventDto, UpdateAdminEventDto } from './dto/create-admin-event.dto';
 import {
   AddEventEligibilityDto,
+  CreatePartnerPassDto,
   SetCouponCommunitiesDto,
   UpdateEventEligibilityDto,
 } from './dto/community-eligibility.dto';
@@ -1688,7 +1689,10 @@ export class AdminService {
     row: {
       id: string;
       eventId: string;
-      hostProfileId: string;
+      hostProfileId: string | null;
+      partnerName?: string | null;
+      isPartner?: boolean;
+      isComplimentary?: boolean;
       communityCode: string;
       maxTickets: number | null;
       soldCount: number;
@@ -1700,7 +1704,7 @@ export class AdminService {
         displayName: string | null;
         communityName: string | null;
         user: { id: string; firstName: string; lastName: string; email: string | null };
-      };
+      } | null;
       ticketCaps?: Array<{
         ticketId: string;
         maxTickets: number | null;
@@ -1725,11 +1729,19 @@ export class AdminService {
       };
     });
 
+    const isPartnerRow = Boolean(row.isPartner || !row.hostProfileId);
+    const displayName = isPartnerRow
+      ? row.partnerName || 'Partner'
+      : row.hostProfile?.communityName || row.hostProfile?.displayName || 'Unnamed Community';
+
     return {
       id: row.id,
       eventId: row.eventId,
       hostProfileId: row.hostProfileId,
-      communityName: row.hostProfile.communityName || row.hostProfile.displayName || 'Unnamed Community',
+      partnerName: row.partnerName ?? null,
+      isPartner: isPartnerRow,
+      isComplimentary: isPartnerRow && Boolean(row.isComplimentary),
+      communityName: displayName,
       communityCode: row.communityCode,
       maxTickets: row.maxTickets,
       soldCount: row.soldCount,
@@ -1767,6 +1779,110 @@ export class AdminService {
       capMap.set(item.ticketId, item.maxTickets ?? null);
     }
     return capMap;
+  }
+
+  async addPartnerPassEligibility(eventId: string, dto: CreatePartnerPassDto) {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: { id: true, kind: true },
+    });
+    if (!event) throw new NotFoundException('Event not found');
+    if (event.kind !== 'TICKETED_ONLY') {
+      throw new BadRequestException('Partner passes are only available for Ticketed Events');
+    }
+
+    const partnerName = dto.partnerName.trim();
+    if (!partnerName) {
+      throw new BadRequestException('Partner name is required');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      if (typeof (tx as any).$queryRaw === 'function') {
+        await (tx as any).$queryRaw`
+          SELECT id FROM event_tickets WHERE "eventId" = ${eventId} ORDER BY id ASC FOR UPDATE
+        `;
+      }
+
+      const eventTiers = await tx.eventTicket.findMany({
+        where: { eventId },
+        select: { id: true, name: true, price: true, totalCapacity: true, soldCount: true },
+      });
+      const requestedCapMap = this.validateRequestedTierCaps(dto.tierCaps, eventTiers);
+
+      const existingAll = await tx.communityEventEligibility.findMany({
+        where: { eventId },
+        select: {
+          communityCode: true,
+          ticketCaps: { select: { ticketId: true, maxTickets: true, soldCount: true } },
+        },
+      });
+      const existingCodes = new Set(existingAll.map((r) => r.communityCode));
+
+      let code: string;
+      if (dto.communityCode?.trim()) {
+        code = this.normalizeManualCommunityCode(dto.communityCode);
+        if (existingCodes.has(code)) {
+          throw new ConflictException(`Access code "${code}" is already in use for this event`);
+        }
+      } else {
+        code = this.generateCommunityCode();
+        let attempts = 0;
+        while (existingCodes.has(code) && attempts < 20) {
+          code = this.generateCommunityCode();
+          attempts += 1;
+        }
+        if (existingCodes.has(code)) {
+          throw new ConflictException('Could not generate a unique partner code, please try again');
+        }
+      }
+
+      const positiveSum = Array.from(requestedCapMap.values()).reduce<number>(
+        (sum, v) => sum + (v !== null && v > 0 ? v : 0),
+        0,
+      );
+      if (positiveSum <= 0 && !dto.maxTickets) {
+        throw new BadRequestException('Allocate at least 1 pass in at least one ticket category');
+      }
+
+      const created = await tx.communityEventEligibility.create({
+        data: {
+          eventId,
+          hostProfileId: null,
+          partnerName,
+          isPartner: true,
+          isComplimentary: true,
+          communityCode: code,
+          maxTickets: dto.maxTickets ?? (positiveSum > 0 ? positiveSum : null),
+          isActive: true,
+          ticketCaps: {
+            create: eventTiers.map((t) => ({
+              ticketId: t.id,
+              maxTickets: requestedCapMap.has(t.id) ? requestedCapMap.get(t.id)! : 0,
+              soldCount: 0,
+            })),
+          },
+        },
+        include: {
+          ticketCaps: { select: { ticketId: true, maxTickets: true, soldCount: true } },
+        },
+      });
+
+      const allocatedByTicketId = new Map<string, number>();
+      for (const el of existingAll) {
+        for (const c of el.ticketCaps ?? []) {
+          if (c.maxTickets !== null) {
+            allocatedByTicketId.set(c.ticketId, (allocatedByTicketId.get(c.ticketId) ?? 0) + c.maxTickets);
+          }
+        }
+      }
+      for (const c of created.ticketCaps ?? []) {
+        if (c.maxTickets !== null) {
+          allocatedByTicketId.set(c.ticketId, (allocatedByTicketId.get(c.ticketId) ?? 0) + c.maxTickets);
+        }
+      }
+
+      return this.formatEligibilityRow({ ...created, hostProfile: null }, eventTiers, allocatedByTicketId);
+    });
   }
 
   async addEventEligibility(eventId: string, dto: AddEventEligibilityDto) {
@@ -2451,16 +2567,18 @@ export class AdminService {
     const communities = eligibilities.map((el) => {
       const metrics = buildMetrics(el.id);
       const usedCountByCode = new Map(metrics.couponsUsed.map((c) => [c.code, c.count]));
-      const assignedCoupons = eventCoupons
-        .filter((c) => c.communityEligibilities.some((ce) => ce.hostProfileId === el.hostProfileId))
-        .map((c) => ({
-          id: c.id,
-          code: c.code,
-          discountType: c.discountType,
-          discountValue: c.discountValue,
-          isActive: c.isActive,
-          usedCount: usedCountByCode.get(c.code) ?? 0,
-        }));
+      const assignedCoupons = el.hostProfileId
+        ? eventCoupons
+            .filter((c) => c.communityEligibilities.some((ce) => ce.hostProfileId === el.hostProfileId))
+            .map((c) => ({
+              id: c.id,
+              code: c.code,
+              discountType: c.discountType,
+              discountValue: c.discountValue,
+              isActive: c.isActive,
+              usedCount: usedCountByCode.get(c.code) ?? 0,
+            }))
+        : [];
 
       const capByTicketId = new Map((el.ticketCaps ?? []).map((c) => [c.ticketId, c]));
       const tierCaps = eventTiers.map((t) => {
@@ -2474,10 +2592,16 @@ export class AdminService {
         };
       });
 
+      const isPartnerRow = Boolean(el.isPartner || !el.hostProfileId);
       return {
         eligibilityId: el.id,
         hostProfileId: el.hostProfileId,
-        communityName: el.hostProfile.communityName || el.hostProfile.displayName || 'Unnamed Community',
+        partnerName: el.partnerName ?? null,
+        isPartner: isPartnerRow,
+        isComplimentary: isPartnerRow && Boolean(el.isComplimentary),
+        communityName: isPartnerRow
+          ? el.partnerName || 'Partner'
+          : el.hostProfile?.communityName || el.hostProfile?.displayName || 'Unnamed Community',
         communityCode: el.communityCode,
         isActive: el.isActive,
         maxTickets: el.maxTickets,
@@ -2567,6 +2691,9 @@ export class AdminService {
       communityEligibility: {
         select: {
           id: true,
+          partnerName: true,
+          isPartner: true,
+          isComplimentary: true,
           communityCode: true,
           hostProfile: { select: { communityName: true, displayName: true } },
         },
@@ -2590,9 +2717,11 @@ export class AdminService {
       }));
       const totalTickets = ticketsByTier.reduce((sum: number, t: any) => sum + t.quantity, 0);
       const communityName = order.communityEligibility
-        ? order.communityEligibility.hostProfile?.communityName ||
-        order.communityEligibility.hostProfile?.displayName ||
-        'Unnamed Community'
+        ? order.communityEligibility.isPartner || !order.communityEligibility.hostProfile
+          ? order.communityEligibility.partnerName || 'Partner'
+          : order.communityEligibility.hostProfile?.communityName ||
+            order.communityEligibility.hostProfile?.displayName ||
+            'Unnamed Community'
         : 'Unattributed / direct';
 
       return {

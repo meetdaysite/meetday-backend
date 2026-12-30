@@ -77,12 +77,17 @@ export class CheckInService {
 
   private extractCommunityName(order: {
     communityEligibility?: {
+      partnerName?: string | null;
+      isPartner?: boolean;
       hostProfile?: { communityName: string | null; displayName: string | null } | null;
     } | null;
   }): string | null {
-    const hp = order.communityEligibility?.hostProfile;
-    if (!hp) return null;
-    return hp.communityName || hp.displayName || null;
+    const el = order.communityEligibility;
+    if (!el) return null;
+    if (el.isPartner || !el.hostProfile) {
+      return el.partnerName || null;
+    }
+    return el.hostProfile.communityName || el.hostProfile.displayName || null;
   }
 
   async getOrCreateAdminScannerSession(adminUserId: string, eventId: string) {
@@ -572,6 +577,8 @@ export class CheckInService {
                 event: { select: { status: true, kind: true } },
                 communityEligibility: {
                   select: {
+                    partnerName: true,
+                    isPartner: true,
                     hostProfile: { select: { communityName: true, displayName: true } },
                   },
                 },
@@ -839,6 +846,8 @@ export class CheckInService {
                 event: { select: { status: true } },
                 communityEligibility: {
                   select: {
+                    partnerName: true,
+                    isPartner: true,
                     hostProfile: { select: { communityName: true, displayName: true } },
                   },
                 },
