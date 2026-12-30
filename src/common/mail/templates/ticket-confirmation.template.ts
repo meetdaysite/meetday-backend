@@ -37,6 +37,7 @@ export interface TicketedConfirmationEmailContent {
   buyerName?: string;
   buyerEmail?: string;
   communityName?: string | null;
+  isPartner?: boolean;
   subtotal?: number;
   discountAmount?: number;
   couponCode?: string | null;
@@ -144,7 +145,7 @@ export function ticketedOrderConfirmationTemplate(data: TicketedConfirmationEmai
 
       <div style="border:1px solid #e5e7eb;border-radius:12px;padding:16px;margin-bottom:18px;background:#ffffff;">
         ${data.buyerName ? `<p style="margin:0 0 6px 0;font-size:13px;"><strong>Purchased By:</strong> ${escapeHtml(data.buyerName)}${data.buyerEmail ? ` (${escapeHtml(data.buyerEmail)})` : ''}</p>` : ''}
-        ${data.communityName ? `<p style="margin:0 0 6px 0;font-size:13px;"><strong>Community:</strong> ${escapeHtml(data.communityName)}</p>` : ''}
+        ${data.communityName ? `<p style="margin:0 0 6px 0;font-size:13px;"><strong>${data.isPartner ? 'Partner' : 'Community'}:</strong> ${escapeHtml(data.communityName)}</p>` : ''}
         <p style="margin:0 0 6px 0;font-size:13px;"><strong>Payment Reference:</strong> <span style="font-family:monospace;">${paymentRefText}</span>${data.confirmedAt ? ` &middot; ${escapeHtml(data.confirmedAt)}` : ''}</p>
         ${data.eventDate ? `<p style="margin:0 0 6px 0;font-size:13px;"><strong>Date:</strong> ${escapeHtml(data.eventDate)}${timeText ? ` (${escapeHtml(timeText)})` : ''}</p>` : ''}
         ${venueText ? `<p style="margin:0 0 10px 0;font-size:13px;"><strong>Venue:</strong> ${escapeHtml(venueText)}</p>` : ''}

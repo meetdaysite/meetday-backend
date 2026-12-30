@@ -94,6 +94,7 @@ export class OrderMailProcessor {
             buyerName: ticketedData.buyerName,
             buyerEmail: ticketedData.buyerEmail,
             communityName: ticketedData.communityName,
+            isPartner: ticketedData.isPartner,
             subtotal: ticketedData.subtotal,
             discountAmount: ticketedData.discountAmount,
             couponCode: ticketedData.couponCode,

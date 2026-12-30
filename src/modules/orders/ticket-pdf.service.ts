@@ -32,6 +32,7 @@ interface TicketRenderData {
   venue: string;
   categoryTag: string;
   communityName: string | null;
+  isPartner?: boolean;
   coverBase64: string;
   dateStamp: TicketDateStamp;
   bookerEmail: string | null;
@@ -53,6 +54,7 @@ export interface TicketedEmailData {
   buyerEmail: string | null;
   buyerName: string;
   communityName: string | null;
+  isPartner?: boolean;
   eventTitle: string;
   eventDate: string;
   startTime: string;
@@ -237,6 +239,7 @@ export class TicketPdfService {
       venue: data.venue,
       categoryTag: data.categoryTag,
       communityName: data.communityName,
+      isPartner: data.isPartner,
       coverBase64: data.coverBase64,
       dateStamp: data.dateStamp,
       attendees,
@@ -355,6 +358,10 @@ export class TicketPdfService {
       venue: [order.event.venueName, order.event.city].filter(Boolean).join(', '),
       categoryTag: order.event.category?.name?.toUpperCase() ?? '',
       communityName,
+      isPartner: Boolean(
+        order.communityEligibility &&
+          (order.communityEligibility.isPartner || !order.communityEligibility.hostProfile),
+      ),
       coverBase64,
       dateStamp,
       bookerEmail:
@@ -462,6 +469,10 @@ export class TicketPdfService {
         null,
       buyerName,
       communityName,
+      isPartner: Boolean(
+        order.communityEligibility &&
+          (order.communityEligibility.isPartner || !order.communityEligibility.hostProfile),
+      ),
       eventTitle: order.event.title,
       eventDate,
       startTime: order.event.startTime ?? '',
@@ -626,6 +637,7 @@ function buildTicketHtml(opts: {
   venue: string;
   categoryTag: string;
   communityName: string | null;
+  isPartner?: boolean;
   coverBase64: string;
   dateStamp: TicketDateStamp;
   attendees: Array<{ fullName: string; ticketName: string; ticketCode: string; qrDataUrl: string }>;
@@ -639,6 +651,7 @@ function buildTicketHtml(opts: {
     venue,
     categoryTag,
     communityName,
+    isPartner,
     coverBase64,
     dateStamp,
     attendees,
@@ -647,7 +660,7 @@ function buildTicketHtml(opts: {
   const timeRange = [startTime, endTime].filter(Boolean).join(' – ');
   const dateAndTime = [eventDate, timeRange].filter(Boolean).join('  •  ');
   const badgeText = communityName
-    ? `COMMUNITY · ${communityName}`
+    ? `${isPartner ? 'PARTNER' : 'COMMUNITY'} · ${communityName}`
     : categoryTag || 'OFFICIAL ENTRY PASS';
 
   const calendarSvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`;

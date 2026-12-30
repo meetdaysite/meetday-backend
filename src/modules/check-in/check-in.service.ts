@@ -75,6 +75,16 @@ export class CheckInService {
     return `${appUrl}/community/scan?token=${token}`;
   }
 
+  private isPartnerOrder(order: {
+    communityEligibility?: {
+      isPartner?: boolean;
+      hostProfile?: { communityName: string | null; displayName: string | null } | null;
+    } | null;
+  }): boolean {
+    const el = order.communityEligibility;
+    return Boolean(el && (el.isPartner || !el.hostProfile));
+  }
+
   private extractCommunityName(order: {
     communityEligibility?: {
       partnerName?: string | null;
@@ -601,6 +611,7 @@ export class CheckInService {
 
     const isTicketedOnly = attendee.orderItem.order.event.kind === 'TICKETED_ONLY';
     const communityName = isTicketedOnly ? this.extractCommunityName(attendee.orderItem.order) : null;
+    const isPartner = isTicketedOnly && this.isPartnerOrder(attendee.orderItem.order);
 
     if (attendee.checkedInAt) {
       this.auditLogService.log({
@@ -625,7 +636,7 @@ export class CheckInService {
         checkedInAt: attendee.checkedInAt,
         ticketCodeSuffix: dto.ticketCode.slice(-4),
         gateName,
-        ...(isTicketedOnly ? { attendeeName: attendee.fullName, communityName } : {}),
+        ...(isTicketedOnly ? { attendeeName: attendee.fullName, communityName, isPartner } : {}),
         order: this.buildGroupView(attendee.orderItem),
       };
     }
@@ -658,7 +669,7 @@ export class CheckInService {
     return {
       alreadyCheckedIn: false,
       checkedInAt,
-      ...(isTicketedOnly ? { attendeeName: attendee.fullName, communityName } : {}),
+      ...(isTicketedOnly ? { attendeeName: attendee.fullName, communityName, isPartner } : {}),
       order: this.buildGroupView({ ...attendee.orderItem, attendees: siblings }),
     };
   }
@@ -806,13 +817,14 @@ export class CheckInService {
 
     const isTicketedOnly = order.event?.kind === 'TICKETED_ONLY';
     const communityName = isTicketedOnly ? this.extractCommunityName(order) : null;
+    const isPartner = isTicketedOnly && this.isPartnerOrder(order);
     const firstAttendee =
       matchedAttendeeName ?? order.items.flatMap((it) => it.attendees)[0]?.fullName;
 
     return {
       bookingCode: order.bookingId,
       orderStatus: order.status,
-      ...(isTicketedOnly ? { ...(firstAttendee ? { attendeeName: firstAttendee } : {}), communityName } : {}),
+      ...(isTicketedOnly ? { ...(firstAttendee ? { attendeeName: firstAttendee } : {}), communityName, isPartner } : {}),
       items: order.items.map((item) => ({
         orderItemId: item.id,
         ticketType: item.ticket.name,
@@ -869,12 +881,14 @@ export class CheckInService {
       throw new BadRequestException('This ticket has been cancelled');
 
     const communityName = this.extractCommunityName(attendee.orderItem.order);
+    const isPartner = this.isPartnerOrder(attendee.orderItem.order);
 
     if (attendee.checkedInAt) {
       return {
         alreadyCheckedIn: true,
         checkedInAt: attendee.checkedInAt,
         communityName,
+        isPartner,
         attendee: {
           fullName: attendee.fullName,
           ticketName: attendee.orderItem.ticket.name,
@@ -905,6 +919,7 @@ export class CheckInService {
       alreadyCheckedIn: false,
       checkedInAt: updated.checkedInAt,
       communityName,
+      isPartner,
       attendee: {
         fullName: updated.fullName,
         ticketName: updated.orderItem.ticket.name,
