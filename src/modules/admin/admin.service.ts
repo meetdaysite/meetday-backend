@@ -1479,15 +1479,6 @@ export class AdminService {
           if (!prev) {
             throw new BadRequestException(`Ticket tier ${t.id} does not belong to this event`);
           }
-          if (
-            eventHasSoldTickets &&
-            typeof prev.totalCapacity === 'number' &&
-            t.totalCapacity < prev.totalCapacity
-          ) {
-            throw new BadRequestException(
-              `Capacity for "${t.name}" (${t.totalCapacity}) can only be increased once tickets have been bought (current: ${prev.totalCapacity})`,
-            );
-          }
           if (t.totalCapacity < prev.soldCount) {
             throw new BadRequestException(
               `Capacity for "${t.name}" cannot be reduced below sold count (${prev.soldCount})`,
@@ -1818,6 +1809,30 @@ export class AdminService {
       });
       const existingCodes = new Set(existingAll.map((r) => r.communityCode));
 
+      const allocatedByTicketId = new Map<string, number>();
+      for (const el of existingAll) {
+        for (const c of el.ticketCaps ?? []) {
+          if (c.maxTickets !== null) {
+            allocatedByTicketId.set(c.ticketId, (allocatedByTicketId.get(c.ticketId) ?? 0) + c.maxTickets);
+          }
+        }
+      }
+
+      // Enforce invariant: total finite caps across all communities & partners <= EventTicket.totalCapacity
+      for (const tier of eventTiers) {
+        const perCap = requestedCapMap.get(tier.id);
+        if (perCap !== undefined && perCap !== null && perCap > 0) {
+          const currentAllocated = allocatedByTicketId.get(tier.id) ?? 0;
+          const projectedTotal = currentAllocated + perCap;
+          if (projectedTotal > tier.totalCapacity) {
+            const remainingAllocatable = Math.max(0, tier.totalCapacity - currentAllocated);
+            throw new BadRequestException(
+              `Total allocated cap for "${tier.name}" (${projectedTotal}) cannot exceed its total capacity (${tier.totalCapacity}). Remaining unallocated: ${remainingAllocatable}.`,
+            );
+          }
+        }
+      }
+
       let code: string;
       if (dto.communityCode?.trim()) {
         code = this.normalizeManualCommunityCode(dto.communityCode);
@@ -1867,14 +1882,6 @@ export class AdminService {
         },
       });
 
-      const allocatedByTicketId = new Map<string, number>();
-      for (const el of existingAll) {
-        for (const c of el.ticketCaps ?? []) {
-          if (c.maxTickets !== null) {
-            allocatedByTicketId.set(c.ticketId, (allocatedByTicketId.get(c.ticketId) ?? 0) + c.maxTickets);
-          }
-        }
-      }
       for (const c of created.ticketCaps ?? []) {
         if (c.maxTickets !== null) {
           allocatedByTicketId.set(c.ticketId, (allocatedByTicketId.get(c.ticketId) ?? 0) + c.maxTickets);
@@ -2104,25 +2111,6 @@ export class AdminService {
         );
       }
 
-      const eventHasSoldTickets =
-        eventTiers.some((t) => t.soldCount > 0) || existing.soldCount > 0;
-      if (eventHasSoldTickets && dto.maxTickets !== undefined) {
-        if (existing.maxTickets === null && dto.maxTickets !== null) {
-          throw new BadRequestException(
-            'Community cap cannot be reduced from Unlimited once tickets have been bought',
-          );
-        }
-        if (
-          existing.maxTickets !== null &&
-          dto.maxTickets !== null &&
-          dto.maxTickets < existing.maxTickets
-        ) {
-          throw new BadRequestException(
-            `Community cap (${dto.maxTickets}) can only be increased once tickets have been bought (current: ${existing.maxTickets})`,
-          );
-        }
-      }
-
       let nextCommunityCode: string | undefined;
       if (dto.communityCode !== undefined) {
         nextCommunityCode = this.normalizeManualCommunityCode(dto.communityCode);
@@ -2162,23 +2150,6 @@ export class AdminService {
           const tier = tierById.get(ticketId)!;
           const existingCap = selfCapByTicketId.get(ticketId);
           const currentSold = existingCap?.soldCount ?? 0;
-
-          if (eventHasSoldTickets && existingCap) {
-            if (existingCap.maxTickets === null && nextCap !== null) {
-              throw new BadRequestException(
-                `Cap for "${tier.name}" cannot be reduced from Unlimited once tickets have been bought`,
-              );
-            }
-            if (
-              existingCap.maxTickets !== null &&
-              nextCap !== null &&
-              nextCap < existingCap.maxTickets
-            ) {
-              throw new BadRequestException(
-                `Cap for "${tier.name}" (${nextCap}) can only be increased once tickets have been bought (current: ${existingCap.maxTickets})`,
-              );
-            }
-          }
 
           if (nextCap !== null) {
             if (nextCap < currentSold) {

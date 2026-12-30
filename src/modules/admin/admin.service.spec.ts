@@ -1977,8 +1977,8 @@ describe('AdminService', () => {
       expect(updated.communityCode).toBe('CUSTOM_26');
     });
 
-    it('rejects decreasing totalCapacity or community tierCaps once tickets are bought, while allowing decreases before sales', async () => {
-      // Event WITH sold tickets -> decreasing tier totalCapacity rejected
+    it('allows decreasing totalCapacity and community tierCaps down to soldCount, and rejects below soldCount', async () => {
+      // Event WITH sold tickets (soldCount: 1) -> decreasing totalCapacity 50 -> 40 is allowed
       prisma.event.findUnique.mockResolvedValueOnce({
         id: 'ev-1',
         kind: 'TICKETED_ONLY',
@@ -1996,13 +1996,15 @@ describe('AdminService', () => {
           },
         ],
       });
+      prisma.event.update.mockResolvedValueOnce({ id: 'ev-1', title: 'Updated', slug: 'summer-bash', tickets: [] });
+      prisma.eventTicket.update.mockResolvedValueOnce({});
       await expect(
         service.updateTicketedEvent('ev-1', adminId, {
           tickets: [{ id: 't-1', name: 'VIP', price: 1000, totalCapacity: 40 }],
         }),
-      ).rejects.toThrow(BadRequestException);
+      ).resolves.toBeDefined();
 
-      // Event WITHOUT sold tickets -> decreasing tier totalCapacity allowed
+      // Event WITH sold tickets (soldCount: 5) -> decreasing totalCapacity below soldCount (3) is rejected
       prisma.event.findUnique.mockResolvedValueOnce({
         id: 'ev-1',
         kind: 'TICKETED_ONLY',
@@ -2014,19 +2016,19 @@ describe('AdminService', () => {
             id: 't-1',
             name: 'VIP',
             totalCapacity: 50,
-            soldCount: 0,
-            _count: { orderItems: 0 },
+            soldCount: 5,
+            _count: { orderItems: 5 },
             communityTicketCaps: [],
           },
         ],
       });
-      prisma.event.update.mockResolvedValueOnce({ id: 'ev-1', title: 'Updated', tickets: [] });
-      prisma.eventTicket.update.mockResolvedValueOnce({});
-      await service.updateTicketedEvent('ev-1', adminId, {
-        tickets: [{ id: 't-1', name: 'VIP', price: 1000, totalCapacity: 30 }],
-      });
+      await expect(
+        service.updateTicketedEvent('ev-1', adminId, {
+          tickets: [{ id: 't-1', name: 'VIP', price: 1000, totalCapacity: 3 }],
+        }),
+      ).rejects.toThrow(BadRequestException);
 
-      // Eligibility cap WITH sold tickets -> decreasing 20 -> 15 rejected even though >= sold (3)
+      // Eligibility cap WITH sold tickets (soldCount: 3) -> decreasing 20 -> 2 (below soldCount) is rejected
       prisma.communityEventEligibility.findFirst.mockResolvedValueOnce({
         id: 'elig-1',
         eventId: 'ev-1',
@@ -2042,7 +2044,7 @@ describe('AdminService', () => {
       ]);
       await expect(
         service.updateEventEligibility('ev-1', 'elig-1', {
-          tierCaps: [{ ticketId: 't-1', maxTickets: 15 }],
+          tierCaps: [{ ticketId: 't-1', maxTickets: 2 }],
         }),
       ).rejects.toThrow(BadRequestException);
     });
