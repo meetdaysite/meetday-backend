@@ -1742,7 +1742,9 @@ export class EventsService {
             eligibility.hostProfile.displayName ||
             'Community Partner',
       remainingCap,
-      maxQuantityPerOrder: this.getMaxQuantityPerOrder(),
+      maxQuantityPerOrder: isComplimentaryRow
+        ? Math.min(this.getMaxQuantityPerOrder(), 2)
+        : this.getMaxQuantityPerOrder(),
       expiresAt: new Date(payload.exp * 1000).toISOString(),
       availableCoupons,
       tiers: event.tickets.map((t) => {
@@ -1825,12 +1827,13 @@ export class EventsService {
 
     const activeEligibility = eligibility!;
     const isPartnerRow = activeEligibility.isPartner || !activeEligibility.hostProfileId;
+    const isComplimentaryRow = isPartnerRow && activeEligibility.isComplimentary;
     return {
       id: activeEligibility.id,
       eventId: activeEligibility.eventId,
       hostProfileId: activeEligibility.hostProfileId,
       isPartner: isPartnerRow,
-      isComplimentary: isPartnerRow && activeEligibility.isComplimentary,
+      isComplimentary: isComplimentaryRow,
       communityCode: activeEligibility.communityCode,
       maxTickets: activeEligibility.maxTickets,
       soldCount: activeEligibility.soldCount,
@@ -1841,7 +1844,9 @@ export class EventsService {
           : activeEligibility.hostProfile.communityName ||
             activeEligibility.hostProfile.displayName ||
             'Community Partner',
-      maxQuantityPerOrder: this.getMaxQuantityPerOrder(),
+      maxQuantityPerOrder: isComplimentaryRow
+        ? Math.min(this.getMaxQuantityPerOrder(), 2)
+        : this.getMaxQuantityPerOrder(),
     };
   }
 }

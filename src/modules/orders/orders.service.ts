@@ -286,6 +286,31 @@ export class OrdersService {
       if (totalQuantity <= 0) {
         throw new BadRequestException('Order must contain at least one ticket');
       }
+      const isPartnerComplimentary =
+        Boolean(communityEligibility.isComplimentary && !communityEligibility.hostProfileId);
+      if (isPartnerComplimentary) {
+        const PARTNER_MAX_PER_PERSON = 2;
+        if (totalQuantity > PARTNER_MAX_PER_PERSON) {
+          throw new BadRequestException('Only 2 tickets are allowed per person for partner passes');
+        }
+        const alreadyClaimed = (this.prisma as any).orderItem?.aggregate
+          ? await this.prisma.orderItem.aggregate({
+              _sum: { quantity: true },
+              where: {
+                order: {
+                  userId,
+                  eventId: dto.eventId,
+                  communityEligibilityId: communityEligibility.id,
+                  status: { in: ['PENDING_PAYMENT', 'CONFIRMED', 'PARTIALLY_REFUNDED'] },
+                },
+              },
+            })
+          : null;
+        const priorCount = alreadyClaimed?._sum?.quantity ?? 0;
+        if (priorCount + totalQuantity > PARTNER_MAX_PER_PERSON) {
+          throw new BadRequestException('Only 2 tickets are allowed per person for partner passes');
+        }
+      }
       if (totalQuantity > communityEligibility.maxQuantityPerOrder) {
         throw new BadRequestException(
           `Maximum ${communityEligibility.maxQuantityPerOrder} tickets allowed per order`,
