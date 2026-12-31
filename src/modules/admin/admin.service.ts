@@ -87,7 +87,7 @@ import {
   EventChanges,
   VenueMateriality,
 } from '../events/event-changes.util';
-import { APPROVED_EVENT_STATUSES, parseTimeOfDay } from '../events/event-time.util';
+import { APPROVED_EVENT_STATUSES, getEventEndAt, parseTimeOfDay } from '../events/event-time.util';
 
 const COMMUNITY_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const COMMUNITY_CODE_LENGTH = 8;
@@ -1571,9 +1571,56 @@ export class AdminService {
         }
       }
 
+      const dateOrTimeChanged =
+        dto.eventDate !== undefined || dto.endDate !== undefined || dto.endTime !== undefined;
+      const effectiveEnd = effEndDate ?? effEventDate;
+      const eventCutoff = effectiveEnd
+        ? new Date(
+            Date.UTC(
+              effectiveEnd.getUTCFullYear(),
+              effectiveEnd.getUTCMonth(),
+              effectiveEnd.getUTCDate() + 1,
+            ),
+          )
+        : null;
+      const isNowInFuture = Boolean(eventCutoff && eventCutoff > new Date());
+      const shouldReactivate = dateOrTimeChanged && isNowInFuture;
+
+      if (shouldReactivate) {
+        // Clear expired ticket saleEndDate so tiers become purchasable again.
+        if (typeof (tx as any).eventTicket?.updateMany === 'function') {
+          await tx.eventTicket.updateMany({
+            where: { eventId, saleEndDate: { lt: new Date() } },
+            data: { saleEndDate: null },
+          });
+        }
+        // Extend active scanner session expiries to match the new event end.
+        if (typeof (tx as any).eventScannerSession?.updateMany === 'function') {
+          const now = new Date();
+          const effEndTime = dto.endTime !== undefined ? dto.endTime.trim() : existing.endTime;
+          const computedEnd = getEventEndAt({
+            eventDate: effEventDate,
+            endDate: effEndDate,
+            startTime: dto.startTime !== undefined ? dto.startTime.trim() : existing.startTime,
+            endTime: effEndTime,
+          });
+          const minExpiry = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+          const nextExpiry = computedEnd
+            ? new Date(Math.max(computedEnd.getTime() + 60 * 60 * 1000, minExpiry.getTime()))
+            : minExpiry;
+          await tx.eventScannerSession.updateMany({
+            where: { eventId, isActive: true },
+            data: { expiresAt: nextExpiry },
+          });
+        }
+      }
+
       return tx.event.update({
         where: { id: eventId },
         data: {
+          ...(shouldReactivate && existing.status === EventStatus.COMPLETED
+            ? { status: EventStatus.PUBLISHED }
+            : {}),
           ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
           ...(dto.description !== undefined ? { description: dto.description?.trim() || null } : {}),
           ...(dto.eventDate !== undefined ? { eventDate: new Date(dto.eventDate) } : {}),
