@@ -1298,6 +1298,9 @@ export class EventsService {
       },
     });
     if (!event) throw new NotFoundException('Event not found');
+    if (hasEventEnded(event)) {
+      throw new NotFoundException('Event has ended');
+    }
     const coverKey = event.media?.[0]?.url ?? null;
     const posterUrl = coverKey
       ? await this.storageService.getPresignedDownloadUrl(coverKey).catch(() => null)
@@ -1549,6 +1552,10 @@ export class EventsService {
       },
       select: {
         id: true,
+        eventDate: true,
+        endDate: true,
+        startTime: true,
+        endTime: true,
         communityEligibilities: {
           select: {
             id: true,
@@ -1588,6 +1595,9 @@ export class EventsService {
       await this.recordVerifyCodeFailure(clientIp, normalizedSlug);
       throw new UnauthorizedException('Invalid code');
     }
+    if (hasEventEnded(event)) {
+      throw new BadRequestException('Event has ended');
+    }
 
     const nowSec = Math.floor(Date.now() / 1000);
     const ttlSeconds = this.getTokenTtlSeconds();
@@ -1626,6 +1636,10 @@ export class EventsService {
       select: {
         id: true,
         slug: true,
+        eventDate: true,
+        endDate: true,
+        startTime: true,
+        endTime: true,
         tickets: {
           orderBy: { price: 'asc' },
           select: {
@@ -1643,6 +1657,9 @@ export class EventsService {
 
     if (!event) {
       throw new NotFoundException('Event not found');
+    }
+    if (hasEventEnded(event)) {
+      throw new BadRequestException('Event has ended');
     }
     if (payload.eventId !== event.id) {
       throw new ForbiddenException('Access token is not valid for this event');

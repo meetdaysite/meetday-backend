@@ -17,7 +17,7 @@ export class EventsCompletionCron {
 
   constructor(private readonly prisma: PrismaService) {}
 
-  @Cron(CronExpression.EVERY_30_MINUTES, { name: 'complete-ended-events' })
+  @Cron(CronExpression.EVERY_5_MINUTES, { name: 'complete-ended-events' })
   async completeEndedEvents(): Promise<{ completed: number }> {
     const now = new Date();
 

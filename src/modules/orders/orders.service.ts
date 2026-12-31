@@ -27,6 +27,7 @@ import { CancelTicketsDto } from '../refunds/dto/cancel-tickets.dto';
 import { TicketPdfService } from './ticket-pdf.service';
 import { InvoicePdfService } from './invoice-pdf.service';
 import { EventsService } from '../events/events.service';
+import { hasEventEnded } from '../events/event-time.util';
 import { Prisma } from '@prisma/client';
 
 async function generateUniqueBookingId(
@@ -179,6 +180,8 @@ export class OrdersService {
         status: true,
         eventDate: true,
         endDate: true,
+        startTime: true,
+        endTime: true,
         platformFeeWaived: true,
         hostProfile: {
           select: {
@@ -248,17 +251,7 @@ export class OrdersService {
         throw new ForbiddenException('Please verify your phone number before purchasing tickets');
       }
 
-      const effectiveEndDate = event.endDate ?? event.eventDate;
-      const eventCutoff = effectiveEndDate
-        ? new Date(
-            Date.UTC(
-              effectiveEndDate.getUTCFullYear(),
-              effectiveEndDate.getUTCMonth(),
-              effectiveEndDate.getUTCDate() + 1,
-            ),
-          )
-        : null;
-      if (eventCutoff && eventCutoff <= new Date()) {
+      if (hasEventEnded(event)) {
         throw new BadRequestException('Event has already passed');
       }
     } else {
